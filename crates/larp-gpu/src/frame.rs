@@ -10,7 +10,7 @@
 //! the clock to presentation if a title paces by them.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,17 +37,32 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
-fn even_pacing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+/// `LARP_EVEN_PACING=1` or F10 toggle: frames begin at least one interval apart,
+/// never sooner to catch up (see [`wait`]).
+static EVEN_PACING: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn even_pacing_cell() -> &'static std::sync::atomic::AtomicBool {
+    EVEN_PACING.get_or_init(|| {
         let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
         if on {
             tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
         }
-        on
+        std::sync::atomic::AtomicBool::new(on)
     })
+}
+
+fn even_pacing() -> bool {
+    even_pacing_cell().load(Ordering::Relaxed)
+}
+
+/// Live toggle for even frame pacing from the F10 menu.
+pub fn set_even_pacing(on: bool) {
+    even_pacing_cell().store(on, Ordering::Relaxed);
+}
+
+/// Whether even frame pacing is currently active.
+pub fn even_pacing_on() -> bool {
+    even_pacing()
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -182,8 +197,21 @@ pub(crate) extern "system" fn wait(
             return;
         }
         let target = Instant::now() + dur;
-        const SPIN_GUARD: Duration = Duration::from_micros(1500);
-        if let Some(coarse) = dur.checked_sub(SPIN_GUARD) {
+        // Bound the busy wait so frame pacing leaves CPU time for other work.
+        static SPIN_GUARD: OnceLock<Duration> = OnceLock::new();
+        let spin_guard = *SPIN_GUARD.get_or_init(|| {
+            let micros = std::env::var("LARP_FRAME_SPIN_US")
+                .ok()
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .unwrap_or(1500)
+                .min(1500);
+            Duration::from_micros(micros)
+        });
+        if spin_guard.is_zero() {
+            std::thread::sleep(dur);
+            return;
+        }
+        if let Some(coarse) = dur.checked_sub(spin_guard) {
             if !coarse.is_zero() {
                 std::thread::sleep(coarse);
             }

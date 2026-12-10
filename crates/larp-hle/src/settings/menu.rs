@@ -30,12 +30,12 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 82;
 /// Options shown at once; the list scrolls past them.
-const VISIBLE: usize = 14;
+const VISIBLE: usize = 16;
 const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 34;
-const WHEN_AT: u16 = 60;
+const VALUE_AT: u16 = 36;
+const WHEN_AT: u16 = 64;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
@@ -46,8 +46,8 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; 3],
+    top: [usize; 3],
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -61,7 +61,7 @@ pub(super) struct Menu {
     note: Option<String>,
 }
 
-const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+const PAGES: [Page; 3] = [Page::Picture, Page::Untested, Page::Controls];
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -82,6 +82,78 @@ fn pick(index: usize) -> Pick {
 /// Whether the menu is shown (mouse and keyboard lets the mouse go while it is).
 pub fn is_open() -> bool {
     state().as_ref().is_some_and(|s| s.menu.open)
+}
+
+/// Inject a single menu action from mouse events (scroll wheel, LMB confirm, RMB back, XButtons).
+pub fn pulse(act: u32) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open || act == 0 {
+        return;
+    }
+    act_on(s, act);
+    if s.menu.open {
+        show(s);
+    }
+}
+
+/// Hover row selection in the F10 Vice City Neon menu from normalized window `[nx, ny]`.
+pub fn mouse_hover(nx: f32, ny: f32) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open || s.menu.edit.is_some() {
+        return;
+    }
+    // The centered F10 panel spans roughly `nx in 0.14..0.86`, option rows `ny in 0.22..0.72`.
+    if !(0.12..=0.88).contains(&nx) || !(0.22..=0.72).contains(&ny) {
+        return;
+    }
+    let page = s.menu.page;
+    let list = on_page(s, page);
+    if list.is_empty() {
+        return;
+    }
+    let row_f = ((ny - 0.22) / 0.50 * VISIBLE as f32).floor() as isize;
+    let slot = row_f.clamp(0, (VISIBLE as isize) - 1) as usize;
+    let target = s.menu.top[page] + slot;
+    if target < list.len() && s.menu.cursor[page] != target {
+        s.menu.cursor[page] = target;
+        show(s);
+    }
+}
+
+/// Mouse click in the F10 Vice City Neon menu: click top tabs `[Picture] / [Graphics+] / [PC & Controls]`
+/// or click any option row to open/confirm its value!
+pub fn mouse_click(nx: f32, ny: f32) {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if !s.menu.open {
+        return;
+    }
+    // Top title band tabs (`ny in 0.10..0.19`, right half `nx in 0.45..0.88`):
+    if s.menu.edit.is_none() && (0.09..=0.20).contains(&ny) && (0.44..=0.88).contains(&nx) {
+        let tab = if nx < 0.57 {
+            0
+        } else if nx < 0.71 {
+            1
+        } else {
+            2
+        };
+        if s.menu.page != tab {
+            s.menu.page = tab;
+            show(s);
+        }
+        return;
+    }
+    drop(guard);
+    mouse_hover(nx, ny);
+    pulse(CONFIRM);
 }
 
 /// The menu's share of a poll of the input: `held`, the actions held now,
@@ -341,10 +413,11 @@ fn show(s: &State) {
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
     let mut rows = Vec::new();
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let mut title = vec![span(1, "ZWYNLARP-AMD", Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::text("menu.page.untested"),
+        "Graphics+",
+        "PC & Controls",
     ];
     let tabs_width: u16 = page_names
         .iter()
@@ -366,6 +439,7 @@ fn show(s: &State) {
     let about_page = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
+        Page::Controls => "Live mouse, F5 minigame stick mode, and frame pacing controls.",
     };
     rows.push(row(
         Band::Plain,

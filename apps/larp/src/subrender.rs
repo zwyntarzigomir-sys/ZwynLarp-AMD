@@ -103,27 +103,68 @@ impl Live {
     }
 }
 
-/// The pointers a texture's state record would hold for the queue slots
-/// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
-/// by the record's address. A record's cells are never taken away: the
-/// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+/// Fast non-cryptographic FxHasher + 64 cache-line-padded shards for zero-contention
+/// lookup across added render-recording worker threads (slots 5..7).
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+type FastTrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6], FastBuildHasher>;
+type FastViewMap = std::collections::HashMap<(usize, usize, usize), usize, FastBuildHasher>;
+
+#[repr(align(64))]
+struct AlignedLock<T>(std::sync::RwLock<Option<T>>);
+
+const SHARDS: usize = 64;
+
+#[inline(always)]
+fn track_shard(entry: usize) -> &'static std::sync::RwLock<Option<FastTrackMap>> {
+    static TRACK: [AlignedLock<FastTrackMap>; SHARDS] = [const { AlignedLock(std::sync::RwLock::new(None)) }; SHARDS];
+    let idx = ((entry >> 6) ^ (entry >> 13)) & (SHARDS - 1);
+    &TRACK[idx].0
+}
+
+#[inline(always)]
+fn view_shard(row: usize, thread: usize, index: usize) -> &'static std::sync::RwLock<Option<FastViewMap>> {
+    static SHADOW_VIEWS: [AlignedLock<FastViewMap>; SHARDS] = [const { AlignedLock(std::sync::RwLock::new(None)) }; SHARDS];
+    let h = (row >> 4).wrapping_mul(31).wrapping_add(thread.wrapping_mul(17)).wrapping_add(index);
+    &SHADOW_VIEWS[h & (SHARDS - 1)].0
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = track_shard(entry);
+    if let Some(cells) = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -135,21 +176,15 @@ fn track_made(entry: usize, _: usize) {
 #[repr(C, align(16))]
 struct View([u8; 32]);
 
-/// An added thread's views of the shadow maps' depth targets, by the row,
-/// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
-
 /// The view of target `index` of the row at `row` for the thread whose
-/// index byte is `scaled / 16`. The title's five views of a target differ
-/// in nothing but the range each thread writes before it uses its own
-/// (they have one descriptor), and a use begins and ends within one call
-/// on one thread: an added thread's is a copy of the first thread's, taken
-/// again at every use so that it follows the title's making the views anew.
+/// index byte is `scaled / 16`.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
-    let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+    let thread = scaled >> 4;
+    let key = (row, thread, index);
+    let shard = view_shard(row, thread, index);
+    let known = shard.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
     let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
         *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
     });
     unsafe {

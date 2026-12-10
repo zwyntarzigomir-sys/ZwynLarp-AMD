@@ -54,6 +54,8 @@ const DEFAULT_WHEEL_SENS: f32 = 0.008;
 const WHEEL_DEADZONE: f32 = 0.28;
 /// The key that lets the mouse go and takes it back (F7 to F10 are the layer's own).
 pub(crate) const VK_TOGGLE: u32 = 0x75; // F6
+/// F5: toggle direct Right-Stick mouse mode for minigames (boat washing, pool, etc.).
+pub(crate) const VK_STICK_MODE: u32 = 0x74; // F5
 pub(crate) const VK_SENS_DOWN: u32 = 0xDB; // [
 pub(crate) const VK_SENS_UP: u32 = 0xDD; // ]
 
@@ -74,7 +76,8 @@ static ON: LazyLock<std::sync::atomic::AtomicBool> =
     LazyLock::new(|| std::sync::atomic::AtomicBool::new(var_is("LARP_MNK", "1")));
 /// The mouse may turn the camera while mouse and keyboard is on (`LARP_NATIVE_MOUSE=0` never).
 static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NATIVE_MOUSE", "0"));
-static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
+static MOUSE_INVERT_Y: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(var_is("LARP_MOUSE_INVERT_Y", "1")));
+static STICK_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| AtomicU32::new(1.0f32.to_bits()));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
     let sens = var_f32("LARP_MOUSE_SENS")
@@ -122,7 +125,39 @@ pub fn mouse_sensitivity() -> f32 {
 }
 
 pub fn mouse_invert_y() -> bool {
-    *MOUSE_INVERT_Y
+    MOUSE_INVERT_Y.load(Ordering::Relaxed)
+}
+
+/// Live setter for mouse sensitivity multiplier (1.0 = default 0.0015 rad/count) from F10.
+pub fn set_mouse_sensitivity_mult(mult: f32) {
+    let next = (DEFAULT_MOUSE_SENS * mult).clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
+    MOUSE_SENS_BITS.store(next.to_bits(), Ordering::Relaxed);
+}
+
+/// Live setter for vertical mouse inversion from F10.
+pub fn set_mouse_invert_y(invert: bool) {
+    MOUSE_INVERT_Y.store(invert, Ordering::Relaxed);
+}
+
+/// Live setter for F5 minigame right-stick mouse mode from F10.
+pub fn set_stick_mode(on: bool) {
+    STICK_MODE.store(on, Ordering::Relaxed);
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+}
+
+/// Whether F5 minigame right-stick mouse mode is currently active.
+pub fn stick_mode_on() -> bool {
+    STICK_MODE.load(Ordering::Relaxed)
+}
+
+/// Live setter for minigame stick mouse sensitivity multiplier (default 1.0) from F10.
+pub fn set_stick_mouse_sens(mult: f32) {
+    STICK_SENS_BITS.store(mult.clamp(0.25, 4.0).to_bits(), Ordering::Relaxed);
+}
+
+pub fn stick_mouse_sens() -> f32 {
+    f32::from_bits(STICK_SENS_BITS.load(Ordering::Relaxed))
 }
 
 /// Sensitivity times `factor` (`[`, `]`), within its bounds; logged.
@@ -143,6 +178,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn now_us() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_micros() as u64
+}
+
+pub fn monotonic_us() -> u64 {
+    now_us()
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +640,8 @@ static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
+/// F5: direct mouse -> right-stick mode for minigames (bypasses `look_pull`).
+static STICK_MODE: AtomicBool = AtomicBool::new(false);
 /// The mouse buttons the window's messages have seen down (bit = virtual key 1, 2, 4).
 static LATCHED: AtomicU32 = AtomicU32::new(0);
 /// Buttons held when the mouse was taken: not given to the title until let go.
@@ -621,13 +662,123 @@ static WHEEL_PULSE_DIR: AtomicI32 = AtomicI32::new(0);
 static WHEEL_PULSE_UNTIL_US: AtomicU64 = AtomicU64::new(0);
 /// Distance moved while LMB is held in a menu/map (distinguishes drag-to-pan vs click-to-confirm).
 static MENU_DRAG_DIST: AtomicI32 = AtomicI32::new(0);
-/// Short button pulse (`A` on quick LMB click, `B` on RMB click) in map/menus.
-static MENU_CLICK_BUTTON: AtomicU32 = AtomicU32::new(0);
-static MENU_CLICK_UNTIL_US: AtomicU64 = AtomicU64::new(0);
 /// Smooth stick velocity `(x, y, last_us)` for minigame right-stick fallback and map panning.
 static STICK_VEL: Mutex<(f32, f32, u64)> = Mutex::new((0.0, 0.0, 0));
 /// Virtual stick drag `(x, y, active)` while holding Alt / Mouse5 (RS drag) or Mouse4 (LS drag).
 static DRAG_STICK: Mutex<(f32, f32, bool)> = Mutex::new((0.0, 0.0, false));
+/// Normalized `[0..1, 0..1]` client cursor coordinates for native Pause Menu hover & World Map cursor.
+static UI_CURSOR_NX_BITS: AtomicU32 = AtomicU32::new(0.5f32.to_bits());
+static UI_CURSOR_NY_BITS: AtomicU32 = AtomicU32::new(0.5f32.to_bits());
+static LAST_UI_CLIENT_XY: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+static MENU_HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
+static MENU_HOVER_CONSUMED_SEQ: AtomicU64 = AtomicU64::new(0);
+static MAP_MOUSE_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAP_ZOOM_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub struct MapDragStep {
+    pub prev_norm: [f32; 2],
+    pub cur_norm: [f32; 2],
+    pub dx_px: i32,
+    pub dy_px: i32,
+}
+
+#[derive(Default)]
+struct MapDragTracker {
+    lmb_down: bool,
+    lmb_dragged: bool,
+    lmb_origin: (i32, i32),
+    lmb_last: (i32, i32),
+    lmb_origin_norm: [f32; 2],
+    lmb_last_norm: [f32; 2],
+    mmb_down: bool,
+    mmb_dragged: bool,
+    mmb_origin: (i32, i32),
+    mmb_last: (i32, i32),
+    mmb_origin_norm: [f32; 2],
+    mmb_last_norm: [f32; 2],
+}
+
+static MAP_DRAG_TRACKER: Mutex<MapDragTracker> = Mutex::new(MapDragTracker {
+    lmb_down: false,
+    lmb_dragged: false,
+    lmb_origin: (0, 0),
+    lmb_last: (0, 0),
+    lmb_origin_norm: [0.5, 0.5],
+    lmb_last_norm: [0.5, 0.5],
+    mmb_down: false,
+    mmb_dragged: false,
+    mmb_origin: (0, 0),
+    mmb_last: (0, 0),
+    mmb_origin_norm: [0.5, 0.5],
+    mmb_last_norm: [0.5, 0.5],
+});
+static MAP_DRAG_STEP: Mutex<Option<MapDragStep>> = Mutex::new(None);
+
+/// Engine-frame-aware UI pulse `(button, start_us, start_engine_ms, delay_one_tick)` so clicks & wheel
+/// scrolls are never dropped even at 15-25 FPS, and flick-clicks let `UI_SCREENS_LOOP` focus first.
+#[derive(Clone, Copy)]
+struct UiPulse {
+    button: u32,
+    start_us: u64,
+    start_engine_ms: u32,
+    wait_first_tick: bool,
+}
+
+static UI_PULSES: Mutex<Vec<UiPulse>> = Mutex::new(Vec::new());
+/// Queued menu wheel steps `(remaining_steps, active_dir, phase_is_gap, phase_start_us, phase_engine_ms)`.
+static UI_WHEEL_QUEUE: Mutex<(i32, i32, bool, u64, u32)> = Mutex::new((0, 0, false, 0, 0));
+
+fn push_ui_pulse(button: u32, wait_first_tick: bool) {
+    let now = now_us();
+    let eng = mousehook::engine_time_ms();
+    let mut pulses = lock(&UI_PULSES);
+    pulses.retain(|p| p.button != button);
+    pulses.push(UiPulse {
+        button,
+        start_us: now,
+        start_engine_ms: eng,
+        wait_first_tick,
+    });
+}
+
+fn ui_phase_elapsed(start_us: u64, start_eng: u32, min_us: u64, min_eng_ticks: u32) -> bool {
+    let now = now_us();
+    if now.saturating_sub(start_us) > 350_000 {
+        return true;
+    }
+    if now.saturating_sub(start_us) < min_us {
+        return false;
+    }
+    let cur_eng = mousehook::engine_time_ms();
+    if start_eng == 0 || cur_eng == 0 {
+        return true;
+    }
+    cur_eng.wrapping_sub(start_eng) >= min_eng_ticks
+}
+
+pub fn ui_cursor_norm() -> [f32; 2] {
+    [
+        f32::from_bits(UI_CURSOR_NX_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+        f32::from_bits(UI_CURSOR_NY_BITS.load(Ordering::Relaxed)).clamp(0.0, 1.0),
+    ]
+}
+
+pub fn map_mouse_cursor_active() -> bool {
+    MAP_MOUSE_CURSOR_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_map_mouse_cursor_active(active: bool) {
+    MAP_MOUSE_CURSOR_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+pub fn take_map_drag_step() -> Option<MapDragStep> {
+    lock(&MAP_DRAG_STEP).take()
+}
+
+pub fn take_map_zoom_wheel_delta() -> i32 {
+    MAP_ZOOM_WHEEL_DELTA.swap(0, Ordering::AcqRel)
+}
 
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
@@ -653,8 +804,9 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     }
     let now = now_us();
     LAST_LOOK_PULL_US.store(now, Ordering::Relaxed);
-    // While holding virtual stick drag (Alt / Mouse4 / Mouse5), let `mouse_pad` consume motion.
-    if lock(&DRAG_STICK).2 {
+    // While in F5 minigame stick mode or holding virtual stick drag (Alt / Mouse4 / Mouse5),
+    // let `mouse_pad` consume raw mouse motion instead of `look_pull`.
+    if STICK_MODE.load(Ordering::Relaxed) || lock(&DRAG_STICK).2 {
         return (0, 0);
     }
     let mut latch = lock(&BLEND_LATCH);
@@ -722,9 +874,10 @@ pub(crate) fn on_raw_input(lparam: isize) {
     // SAFETY: a mouse's data.
     let mouse = unsafe { &raw.data.mouse };
     // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
+    // Clamp per-packet deltas to prevent 360-degree camera snaps after alt-tab / DPI spikes.
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        RAW_DX.fetch_add(mouse.lLastX.clamp(-500, 500), Ordering::Relaxed);
+        RAW_DY.fetch_add(mouse.lLastY.clamp(-500, 500), Ordering::Relaxed);
     }
 }
 
@@ -813,9 +966,47 @@ fn focused() -> bool {
     hwnd != 0 && unsafe { wm::GetForegroundWindow() } as usize == hwnd
 }
 
+fn client_xy_and_raw_norm(hwnd: HWND, lparam: isize) -> Option<(i32, i32, [f32; 2])> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let x = (lparam & 0xffff) as i16 as i32;
+    let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+    let mut rect = RECT::default();
+    if unsafe { wm::GetClientRect(hwnd, &mut rect) } == 0 {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let raw_nx = (x - rect.left) as f32 / w as f32;
+    let raw_ny = (y - rect.top) as f32 / h as f32;
+    Some((x, y, [raw_nx, raw_ny]))
+}
+
+/// Updates UI cursor from `(x, y, raw_norm)`. Returns `true` if client `(x, y)` changed.
+fn update_cursor_from_client(x: i32, y: i32, raw_norm: [f32; 2]) -> bool {
+    let changed = {
+        let mut last = lock(&LAST_UI_CLIENT_XY);
+        let c = *last != Some((x, y));
+        *last = Some((x, y));
+        c
+    };
+    let nx = raw_norm[0].clamp(0.0, 1.0);
+    let ny = raw_norm[1].clamp(0.0, 1.0);
+    UI_CURSOR_NX_BITS.store(nx.to_bits(), Ordering::Relaxed);
+    UI_CURSOR_NY_BITS.store(ny.to_bits(), Ordering::Relaxed);
+    if changed {
+        MENU_HOVER_SEQ.fetch_add(1, Ordering::Release);
+    }
+    changed
+}
+
 /// The window's mouse button messages (the title's thread). Returns true
 /// for a click the title is not to see: the one that takes the mouse back.
-pub(crate) fn on_button(message: u32) -> bool {
+pub(crate) fn on_button(hwnd: HWND, message: u32, lparam: isize) -> bool {
     let (bit, down) = match message {
         wm::WM_LBUTTONDOWN => (1 << 1, true),
         wm::WM_LBUTTONUP => (1 << 1, false),
@@ -836,26 +1027,86 @@ pub(crate) fn on_button(message: u32) -> bool {
         USER_WANTS.store(true, Ordering::Relaxed);
         return true;
     }
-    // Map / pause menu interactions when uncaptured (not F10 overlay):
-    // LMB drag = pan map, quick LMB click = A (waypoint/confirm), RMB click = B (back).
+    // Map / Pause Menu interactions when uncaptured (not F10 overlay):
     if !mouse_captured() && wants_raw_input() {
-        match message {
-            wm::WM_LBUTTONDOWN => {
-                MENU_DRAG_DIST.store(0, Ordering::Relaxed);
-                RAW_DX.store(0, Ordering::Relaxed);
-                RAW_DY.store(0, Ordering::Relaxed);
-            }
-            wm::WM_LBUTTONUP => {
-                if MENU_DRAG_DIST.load(Ordering::Relaxed) < 12 {
-                    MENU_CLICK_BUTTON.store(A, Ordering::Relaxed);
-                    MENU_CLICK_UNTIL_US.store(now_us() + 80_000, Ordering::Relaxed);
+        let in_map = mousehook::is_map_active();
+        let coords = client_xy_and_raw_norm(hwnd, lparam);
+        let moved_on_click = coords
+            .map(|(x, y, norm)| update_cursor_from_client(x, y, norm))
+            .unwrap_or(false);
+
+        if in_map {
+            MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            match message {
+                wm::WM_LBUTTONDOWN => {
+                    MENU_DRAG_DIST.store(0, Ordering::Relaxed);
+                    RAW_DX.store(0, Ordering::Relaxed);
+                    RAW_DY.store(0, Ordering::Relaxed);
+                    if let Some((x, y, norm)) = coords {
+                        let mut tr = lock(&MAP_DRAG_TRACKER);
+                        tr.lmb_down = true;
+                        tr.lmb_dragged = false;
+                        tr.lmb_origin = (x, y);
+                        tr.lmb_last = (x, y);
+                        tr.lmb_origin_norm = norm;
+                        tr.lmb_last_norm = norm;
+                    }
                 }
+                wm::WM_LBUTTONUP => {
+                    let (was_down, was_dragged) = {
+                        let mut tr = lock(&MAP_DRAG_TRACKER);
+                        let d = std::mem::replace(&mut tr.lmb_down, false);
+                        let dr = std::mem::replace(&mut tr.lmb_dragged, false);
+                        (d, dr)
+                    };
+                    if was_down && !was_dragged && MENU_DRAG_DIST.load(Ordering::Relaxed) < 12 {
+                        push_ui_pulse(A, false);
+                    }
+                }
+                wm::WM_MBUTTONDOWN => {
+                    if let Some((x, y, norm)) = coords {
+                        let mut tr = lock(&MAP_DRAG_TRACKER);
+                        tr.mmb_down = true;
+                        tr.mmb_dragged = false;
+                        tr.mmb_origin = (x, y);
+                        tr.mmb_last = (x, y);
+                        tr.mmb_origin_norm = norm;
+                        tr.mmb_last_norm = norm;
+                    }
+                }
+                wm::WM_MBUTTONUP => {
+                    let (was_down, was_dragged) = {
+                        let mut tr = lock(&MAP_DRAG_TRACKER);
+                        let d = std::mem::replace(&mut tr.mmb_down, false);
+                        let dr = std::mem::replace(&mut tr.mmb_dragged, false);
+                        (d, dr)
+                    };
+                    if was_down && !was_dragged {
+                        push_ui_pulse(X, false);
+                    }
+                }
+                wm::WM_RBUTTONDOWN => {
+                    push_ui_pulse(B, false);
+                }
+                _ => {}
             }
-            wm::WM_RBUTTONUP => {
-                MENU_CLICK_BUTTON.store(B, Ordering::Relaxed);
-                MENU_CLICK_UNTIL_US.store(now_us() + 80_000, Ordering::Relaxed);
+        } else {
+            // Pause Menu / Settings / Load / Shops:
+            match message {
+                wm::WM_LBUTTONDOWN => {
+                    MENU_DRAG_DIST.store(0, Ordering::Relaxed);
+                    // Confirm hovered item immediately (or 1 engine tick after hover update on flick-click).
+                    push_ui_pulse(A, moved_on_click);
+                }
+                wm::WM_RBUTTONDOWN => {
+                    push_ui_pulse(B, false);
+                }
+                wm::WM_MBUTTONDOWN => {
+                    // Middle-click cycles `< Low / Medium / High >` setting choices right!
+                    push_ui_pulse(RIGHT, moved_on_click);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     false
@@ -871,23 +1122,175 @@ pub(crate) fn on_xbutton(message: u32, wparam: usize) {
     };
     if message == wm::WM_XBUTTONDOWN {
         LATCHED.fetch_or(bit, Ordering::Relaxed);
+        // In Pause Menu / Map: Mouse4 = LB (prev tab), Mouse5 = RB (next tab).
+        if !mouse_captured() && wants_raw_input() {
+            push_ui_pulse(if xbtn == 1 { LEFT_SHOULDER } else { RIGHT_SHOULDER }, false);
+        }
     } else {
         LATCHED.fetch_and(!bit, Ordering::Relaxed);
         SWALLOWED.fetch_and(!bit, Ordering::Relaxed);
     }
 }
 
-/// Mouse wheel scroll (`WM_MOUSEWHEEL`): zoom map in/out or zoom scope while aiming.
+/// Mouse wheel scroll (`WM_MOUSEWHEEL`):
+/// - World Map: native cursor-pivot zoom (`MAP_ZOOM_WHEEL_DELTA`)
+/// - Pause Menu: plain wheel scrolls list Up/Down (`UP`/`DOWN`); Shift+Wheel cycles `< Left / Right >`!
+/// - Gameplay: scope zoom while aiming.
 pub(crate) fn on_wheel(wparam: usize) {
     let delta = ((wparam >> 16) as u16) as i16;
-    if delta != 0 {
-        WHEEL_DELTA.fetch_add(i32::from(delta), Ordering::Relaxed);
+    if delta == 0 {
+        return;
     }
+    if !mouse_captured() && wants_raw_input() {
+        if mousehook::is_map_active() && mousehook::map_zoom_hook_active() {
+            MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            MAP_ZOOM_WHEEL_DELTA.fetch_add(i32::from(delta), Ordering::Relaxed);
+            return;
+        }
+        let mk_shift = (wparam & 0x0004) != 0; // MK_SHIFT
+        if mk_shift && !mousehook::is_map_active() {
+            push_ui_pulse(if delta > 0 { RIGHT } else { LEFT }, false);
+            return;
+        }
+        if !mousehook::is_map_active() {
+            let notches = (i32::from(delta) / 120).clamp(-8, 8);
+            let step = if notches != 0 { notches } else if delta > 0 { 1 } else { -1 };
+            let mut q = lock(&UI_WHEEL_QUEUE);
+            q.0 = (q.0 + step).clamp(-12, 12);
+            return;
+        }
+    }
+    WHEEL_DELTA.fetch_add(i32::from(delta), Ordering::Relaxed);
+}
+
+/// `WM_MOUSEMOVE` in uncaptured menu/map mode: updates normalized `[0..1, 0..1]` client cursor
+/// coordinates for `UI_SCREENS_LOOP` hover-to-select AND native 1:1 World Map cursor & drag.
+pub(crate) fn on_mouse_move(hwnd: HWND, lparam: isize) {
+    let Some((x, y, raw_norm)) = client_xy_and_raw_norm(hwnd, lparam) else {
+        return;
+    };
+    let changed = update_cursor_from_client(x, y, raw_norm);
+    if !changed {
+        return;
+    }
+    if mousehook::is_map_active() {
+        MAP_MOUSE_CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        const DRAG_THRESH_SQ: i32 = 25; // 5 px
+        let mut tr = lock(&MAP_DRAG_TRACKER);
+        let mut dx = 0;
+        let mut dy = 0;
+        let mut prev_norm = raw_norm;
+        let mut dragged_now = false;
+
+        if tr.lmb_down {
+            if !tr.lmb_dragged {
+                let ddx = x - tr.lmb_origin.0;
+                let ddy = y - tr.lmb_origin.1;
+                if ddx * ddx + ddy * ddy >= DRAG_THRESH_SQ {
+                    tr.lmb_dragged = true;
+                    tr.lmb_last = (x, y);
+                    dx = ddx;
+                    dy = ddy;
+                    prev_norm = tr.lmb_origin_norm;
+                    tr.lmb_last_norm = raw_norm;
+                    dragged_now = true;
+                }
+            } else {
+                dx = x - tr.lmb_last.0;
+                dy = y - tr.lmb_last.1;
+                tr.lmb_last = (x, y);
+                prev_norm = tr.lmb_last_norm;
+                tr.lmb_last_norm = raw_norm;
+                dragged_now = true;
+            }
+        } else if tr.mmb_down {
+            if !tr.mmb_dragged {
+                let ddx = x - tr.mmb_origin.0;
+                let ddy = y - tr.mmb_origin.1;
+                if ddx * ddx + ddy * ddy >= DRAG_THRESH_SQ {
+                    tr.mmb_dragged = true;
+                    tr.mmb_last = (x, y);
+                    dx = ddx;
+                    dy = ddy;
+                    prev_norm = tr.mmb_origin_norm;
+                    tr.mmb_last_norm = raw_norm;
+                    dragged_now = true;
+                }
+            } else {
+                dx = x - tr.mmb_last.0;
+                dy = y - tr.mmb_last.1;
+                tr.mmb_last = (x, y);
+                prev_norm = tr.mmb_last_norm;
+                tr.mmb_last_norm = raw_norm;
+                dragged_now = true;
+            }
+        }
+        drop(tr);
+
+        if dragged_now && (dx != 0 || dy != 0) && mousehook::map_drag_hook_active() {
+            let mut slot = lock(&MAP_DRAG_STEP);
+            match slot.as_mut() {
+                Some(existing) => {
+                    existing.cur_norm = raw_norm;
+                    existing.dx_px += dx;
+                    existing.dy_px += dy;
+                }
+                None => {
+                    *slot = Some(MapDragStep {
+                        prev_norm,
+                        cur_norm: raw_norm,
+                        dx_px: dx,
+                        dy_px: dy,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Returns the latest normalized `[nx, ny]` cursor position once per actual mouse movement.
+pub fn take_menu_hover_cursor_if_moved() -> Option<[f32; 2]> {
+    let seq = MENU_HOVER_SEQ.load(Ordering::Acquire);
+    if seq == 0 || seq == MENU_HOVER_CONSUMED_SEQ.load(Ordering::Relaxed) {
+        return None;
+    }
+    MENU_HOVER_CONSUMED_SEQ.store(seq, Ordering::Relaxed);
+    Some([
+        f32::from_bits(UI_CURSOR_NX_BITS.load(Ordering::Relaxed)),
+        f32::from_bits(UI_CURSOR_NY_BITS.load(Ordering::Relaxed)),
+    ])
+}
+
+/// True while dragging LMB/MMB across the map (suppresses hover churn during drag).
+pub fn is_menu_dragging() -> bool {
+    if mouse_captured() {
+        return false;
+    }
+    let tr = lock(&MAP_DRAG_TRACKER);
+    tr.lmb_dragged || tr.mmb_dragged || MENU_DRAG_DIST.load(Ordering::Relaxed) >= 12
 }
 
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.store(0, Ordering::Relaxed);
+    WHEEL_DELTA.store(0, Ordering::Relaxed);
+    MAP_ZOOM_WHEEL_DELTA.store(0, Ordering::Relaxed);
+    MENU_DRAG_DIST.store(0, Ordering::Relaxed);
+    MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    *lock(&LAST_UI_CLIENT_XY) = None;
+    *lock(&MAP_DRAG_TRACKER) = MapDragTracker::default();
+    *lock(&MAP_DRAG_STEP) = None;
+    lock(&UI_PULSES).clear();
+    *lock(&UI_WHEEL_QUEUE) = (0, 0, false, 0, 0);
+    {
+        let mut vel = lock(&STICK_VEL);
+        vel.0 = 0.0;
+        vel.1 = 0.0;
+    }
+    {
+        let mut d = lock(&DRAG_STICK);
+        *d = (0.0, 0.0, false);
+    }
     apply_capture(false);
 }
 
@@ -896,6 +1299,15 @@ pub(crate) fn toggle_capture() {
     let wants = !USER_WANTS.load(Ordering::Relaxed);
     USER_WANTS.store(wants, Ordering::Relaxed);
     tracing::info!(wants, "mouse and keyboard: F6");
+}
+
+/// F5: toggle direct Right-Stick mouse mode for minigames (boat washing, pool, etc.).
+pub(crate) fn toggle_stick_mode() {
+    let on = !STICK_MODE.load(Ordering::Relaxed);
+    STICK_MODE.store(on, Ordering::Relaxed);
+    RAW_DX.store(0, Ordering::Relaxed);
+    RAW_DY.store(0, Ordering::Relaxed);
+    tracing::info!(on, "mouse and keyboard: F5 minigame stick mode");
 }
 
 /// The mouse buttons as the pad, by seat, weapon wheel, map pan/zoom/click,
@@ -919,16 +1331,18 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
     // --- Map & Pause Menu mode (uncaptured, game focused, F10 closed) ---
     if !mouse_captured() {
         if wants_raw_input() {
+            let in_map = mousehook::is_map_active();
             let held = LATCHED.load(Ordering::Relaxed);
             let lmb = (held & (1 << 1)) != 0;
             let dx = RAW_DX.swap(0, Ordering::AcqRel);
             let dy = RAW_DY.swap(0, Ordering::AcqRel);
+
+            // Stick-pan fallback only when on map AND native 1:1 map drag hook isn't active.
             let mut vel = lock(&STICK_VEL);
             let dt = ((now.saturating_sub(vel.2)) as f32 * 1e-6).clamp(0.001, 0.05);
             let decay = (-dt * 18.0).exp();
-            if lmb {
+            if in_map && lmb && !mousehook::map_drag_hook_active() {
                 MENU_DRAG_DIST.fetch_add(dx.abs() + dy.abs(), Ordering::Relaxed);
-                // Dragging the map: smooth Left Stick panning.
                 let gain = 0.055;
                 vel.0 = (vel.0 * decay + dx as f32 * gain).clamp(-1.0, 1.0);
                 vel.1 = (vel.1 * decay - dy as f32 * gain).clamp(-1.0, 1.0);
@@ -939,17 +1353,81 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
                 vel.1 = 0.0;
             }
             vel.2 = now;
-            if now < MENU_CLICK_UNTIL_US.load(Ordering::Relaxed) {
-                pad.buttons |= MENU_CLICK_BUTTON.load(Ordering::Relaxed);
+            drop(vel);
+
+            // Engine-frame-aware button pulses (never dropped at low FPS; flick-click waits 1 tick for hover).
+            {
+                let mut pulses = lock(&UI_PULSES);
+                let cur_eng = mousehook::engine_time_ms();
+                for p in pulses.iter_mut() {
+                    if p.wait_first_tick {
+                        if ui_phase_elapsed(p.start_us, p.start_engine_ms, 14_000, 1) {
+                            p.wait_first_tick = false;
+                            p.start_us = now;
+                            p.start_engine_ms = cur_eng;
+                            pad.buttons |= p.button;
+                        }
+                    } else {
+                        pad.buttons |= p.button;
+                    }
+                }
+                pulses.retain(|p| {
+                    p.wait_first_tick || !ui_phase_elapsed(p.start_us, p.start_engine_ms, 55_000, 2)
+                });
             }
-            // Mouse wheel on map: Zoom In (RT) / Zoom Out (LT).
-            if wheel_dir > 0 {
-                pad.right_trigger = 1.0;
-            } else if wheel_dir < 0 {
-                pad.left_trigger = 1.0;
+
+            // While LMB is held in Pause Menu (after any flick-click hover tick), hold A like Darner.
+            if !in_map && lmb {
+                let waiting_hover = lock(&UI_PULSES).iter().any(|p| p.button == A && p.wait_first_tick);
+                if !waiting_hover {
+                    pad.buttons |= A;
+                }
             }
+
+            // Queued menu scroll-wheel notches (UP / DOWN with clean 1-frame release gap between steps).
+            if !in_map {
+                let mut q = lock(&UI_WHEEL_QUEUE);
+                let cur_eng = mousehook::engine_time_ms();
+                if q.1 != 0 {
+                    if !q.2 {
+                        // Active pulse phase
+                        if ui_phase_elapsed(q.3, q.4, 32_000, 1) {
+                            q.2 = true;
+                            q.3 = now;
+                            q.4 = cur_eng;
+                        } else {
+                            pad.buttons |= if q.1 > 0 { UP } else { DOWN };
+                        }
+                    } else if ui_phase_elapsed(q.3, q.4, 20_000, 1) {
+                        // Gap finished
+                        q.1 = 0;
+                        q.2 = false;
+                    }
+                }
+                if q.1 == 0 && q.0 != 0 {
+                    let dir = if q.0 > 0 { 1 } else { -1 };
+                    q.0 -= dir;
+                    q.1 = dir;
+                    q.2 = false;
+                    q.3 = now;
+                    q.4 = cur_eng;
+                    pad.buttons |= if dir > 0 { UP } else { DOWN };
+                }
+            } else if !mousehook::map_zoom_hook_active() {
+                // Fallback trigger zoom only if native cursor-pivot zoom hook wasn't placed.
+                if wheel_dir > 0 {
+                    pad.right_trigger = 1.0;
+                } else if wheel_dir < 0 {
+                    pad.left_trigger = 1.0;
+                }
+            }
+        } else {
+            MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
         }
         return pad;
+    }
+    if MAP_MOUSE_CURSOR_ACTIVE.load(Ordering::Relaxed) {
+        MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     }
 
     let wheel = mousehook::is_radial_wheel_active();
@@ -1014,28 +1492,28 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
         }
-        // --- Automatic Minigame Mouse -> Right Stick Fallback ---
-        // When `look_pull` (the 3D camera hook) has not been called for >100 ms,
-        // the game is in a minigame (pool, boat pressure-washing, turret, camera, etc.)
-        // that reads the right stick directly instead of `look_pull`.
+        // --- F5 Minigame Stick Mode OR Automatic Minigame Mouse -> Right Stick Fallback ---
+        // In F5 mode, `look_pull` is bypassed so moving the mouse directly drives the right stick
+        // (pressure washer, pool cue, turrets, etc.). Hold Mouse4 to drive left stick instead.
+        let stick_mode = STICK_MODE.load(Ordering::Relaxed);
         let last_look = LAST_LOOK_PULL_US.load(Ordering::Relaxed);
-        if !wheel && now.saturating_sub(last_look) > 100_000 {
+        if !wheel && (stick_mode || now.saturating_sub(last_look) > 100_000) {
             let (dx, dy) = (
                 RAW_DX.swap(0, Ordering::AcqRel),
                 RAW_DY.swap(0, Ordering::AcqRel),
             );
             let mut vel = lock(&STICK_VEL);
             let dt = ((now.saturating_sub(vel.2)) as f32 * 1e-6).clamp(0.001, 0.05);
-            let decay = (-dt * 16.0).exp();
-            let gain = 0.045 * (mouse_sensitivity() / DEFAULT_MOUSE_SENS).clamp(0.4, 2.5);
+            let decay = (-dt * 12.0).exp();
+            let gain = 0.065 * stick_mouse_sens() * (mouse_sensitivity() / DEFAULT_MOUSE_SENS).clamp(0.4, 2.5);
             let sy = if mouse_invert_y() { 1.0 } else { -1.0 };
             vel.0 = (vel.0 * decay + dx as f32 * gain).clamp(-1.0, 1.0);
             vel.1 = (vel.1 * decay + dy as f32 * gain * sy).clamp(-1.0, 1.0);
             vel.2 = now;
-            if vel.0.abs() > 0.02 {
+            if vel.0.abs() > 0.015 {
                 pad.right_x = vel.0;
             }
-            if vel.1.abs() > 0.02 {
+            if vel.1.abs() > 0.015 {
                 pad.right_y = vel.1;
             }
         }

@@ -207,22 +207,25 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+// ZwynLarp-AMD Vice City Neon theme
+const BACKGROUND: [u8; 3] = [14, 10, 26];
+const BORDER: [u8; 3] = [255, 46, 136];
+const TITLE_START: [u8; 3] = [44, 16, 72];
+const TITLE_END: [u8; 3] = [156, 36, 98];
+const SELECTED_BAND: [u8; 3] = [54, 24, 84];
+const ACCENT: [u8; 3] = [255, 46, 136];
+const RULE: [u8; 3] = [74, 44, 108];
+const MARK: [u8; 3] = [255, 244, 252];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [255, 255, 255],
+        Tone::Text => [232, 224, 246],
+        Tone::Dim => [154, 138, 182],
+        Tone::Value => [110, 236, 255],
+        Tone::Fixed => [255, 198, 96],
+        Tone::Now => [112, 242, 178],
+        Tone::Later => [255, 168, 114],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -289,10 +292,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         }
     };
     if look.border {
-        fill(0, 0, width, one, BORDER);
-        fill(0, height - one, width, height, BORDER);
-        fill(0, 0, one, height, BORDER);
-        fill(width - one, 0, width, height, BORDER);
+        let bw = px(2).max(1);
+        fill(0, 0, width, bw, BORDER);
+        fill(0, height - bw, width, height, BORDER);
+        fill(0, 0, bw, height, BORDER);
+        fill(width - bw, 0, width, height, BORDER);
     }
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
@@ -302,8 +306,28 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
         match &row.band {
-            Band::Title => fill(one, y0, width - one, y1, TITLE_BAND),
-            Band::Selected => fill(px(look.margin / 2), y0, width - px(look.margin / 2), y1, SELECTED_BAND),
+            Band::Title => {
+                // Horizontal Vice City sunset gradient + neon pink bottom accent
+                let bw = px(2).max(1);
+                let span_w = width.saturating_sub(2 * bw).max(1);
+                for px_x in bw..width.saturating_sub(bw) {
+                    let t = (px_x - bw) as f32 / span_w as f32;
+                    let col = [
+                        (TITLE_START[0] as f32 + (TITLE_END[0] as f32 - TITLE_START[0] as f32) * t) as u8,
+                        (TITLE_START[1] as f32 + (TITLE_END[1] as f32 - TITLE_START[1] as f32) * t) as u8,
+                        (TITLE_START[2] as f32 + (TITLE_END[2] as f32 - TITLE_START[2] as f32) * t) as u8,
+                    ];
+                    fill(px_x, y0, px_x + 1, y1, col);
+                }
+                let accent_h = px(2).max(1);
+                fill(bw, y1.saturating_sub(accent_h), width.saturating_sub(bw), y1, ACCENT);
+            }
+            Band::Selected => {
+                let pad = px(look.margin / 2);
+                let stripe = px(4).max(2);
+                fill(pad, y0, width - pad, y1, SELECTED_BAND);
+                fill(pad, y0, pad + stripe, y1, ACCENT);
+            }
             Band::Rule => {
                 let line = px(y + rh / 2);
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);

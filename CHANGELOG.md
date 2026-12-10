@@ -1,3 +1,30 @@
+# ZwynLarp-AMD v4.6.4
+
+## Launcher
+
+- Redesigned English WPF launcher with a Vice City-inspired palette, type-to-select dropdowns, and Graphics, Performance, and Controls tabs.
+- Added three 1080p presets, resolution and FSR controls, Series X/S selection, shader preparation, Anti-Lag 2, and control hints.
+- Settings load from the existing INI files. Save and Play write the selected changes, preserve unrelated keys and comments, and keep the game path separate.
+- Automatic per-user AMD Adrenalin registration adds the actual rendering executable on supported local database formats. Registration is idempotent, backs up the database, and leaves global driver settings and AFMF untouched. Set `ZWYN_ADRENALIN_PROFILE=off` in the environment to opt out.
+
+## Graphics and responsiveness
+
+- ZwynMFG extends the native FSR generation path with motion warp for 3×, 4×, 6× and 8×. The standard FSR 2× and Intel XeSS options remain available. XeSS 2× was verified on Radeon RX 7600 XT. Higher ZwynMFG modes may trade image quality and latency for smoother motion.
+- Windows Normal process priority, four shader preparation threads by default in the release profile, six command-recording workers and two storage workers.
+- The launcher uses a 250 µs busy-wait budget for frame pacing. Added a live Even frame pacing option, display-size detection improvements, and reductions to synchronization overhead for command-list tracking and indirect work.
+- Updated the performance overlay and F10 graphics and input settings.
+
+## PC input
+
+- Improved native mouse targeting in menus, map drag and zoom, and in-game cursor handling.
+- Added mouse sensitivity, invert Y, minigame stick mode and minigame stick speed to F10. F5 toggles minigame stick mode, F6 toggles mouse capture, and F9 shows performance.
+
+## Install
+
+Extract the release ZIP into its own folder and open `launcher.cmd`. Choose the directory containing your Xbox Series game files. For an upgrade, back up and copy your existing `data` and `game-dir.txt` into the new folder. Shader preparation can take longer on first launch.
+
+The release contains the compatibility layer and launcher. It requires separately supplied game files. The experimental Clancy/XeMFG setup and unverified Intel 4× on Radeon are outside this release.
+
 # Changelog
 
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).

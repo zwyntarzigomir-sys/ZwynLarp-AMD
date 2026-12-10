@@ -30,6 +30,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input, is_open,
+    mouse_click, mouse_hover, pulse,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -253,13 +254,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // The same, or the variable's numbers: 0 none, 1 or 2 -> 2x (1 gen),
+        // 3 -> 3x (2 gen), 4 -> 4x (3 gen), 6 -> 6x (5 gen), 8 -> 8x (7 gen).
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "5" | "6" => Some(5.0),
+            "7" | "8" => Some(7.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -282,6 +285,15 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .map(|c| c.value)
             }
         }
+        Target::MouseSensitivity
+        | Target::MouseInvertY
+        | Target::StickMouseMode
+        | Target::StickMouseSens
+        | Target::EvenPacing => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -315,6 +327,31 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::DarnerMouse => crate::modules::gameinput::mnk::set_enabled(value == Some(1.0)),
+        Target::MouseSensitivity => {
+            if let Some(v) = value {
+                crate::modules::gameinput::mnk::set_mouse_sensitivity_mult(v as f32);
+            }
+        }
+        Target::MouseInvertY => {
+            if let Some(v) = value {
+                crate::modules::gameinput::mnk::set_mouse_invert_y(v >= 0.5);
+            }
+        }
+        Target::StickMouseMode => {
+            if let Some(v) = value {
+                crate::modules::gameinput::mnk::set_stick_mode(v >= 0.5);
+            }
+        }
+        Target::StickMouseSens => {
+            if let Some(v) = value {
+                crate::modules::gameinput::mnk::set_stick_mouse_sens(v as f32);
+            }
+        }
+        Target::EvenPacing => {
+            if let Some(v) = value {
+                larp_gpu::frame::set_even_pacing(v >= 0.5);
+            }
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -367,7 +404,28 @@ fn ours_status(target: Target) -> String {
         Target::Borderless => larp_gpu::borderless_status(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::DarnerMouse | Target::Field { .. } | Target::OutputSize { .. } => {
+        Target::StickMouseMode => {
+            if crate::modules::gameinput::mnk::stick_mode_on() {
+                "Minigame Stick Mode: ACTIVE (mouse -> Right Stick; press F5 to toggle)".to_owned()
+            } else {
+                "Minigame Stick Mode: OFF (normal 1:1 3D camera; press F5 in minigames)".to_owned()
+            }
+        }
+        Target::EvenPacing => {
+            if larp_gpu::frame::even_pacing_on() {
+                "Even frame pacing: ACTIVE".to_owned()
+            } else {
+                "Even frame pacing: OFF".to_owned()
+            }
+        }
+        Target::Language
+        | Target::FirstPerson
+        | Target::DarnerMouse
+        | Target::MouseSensitivity
+        | Target::MouseInvertY
+        | Target::StickMouseSens
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => {
             String::new()
         }
     }
@@ -682,6 +740,11 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::StickMouseMode
+            | Target::StickMouseSens
+            | Target::EvenPacing
             | Target::Language => None,
         }
     }
@@ -725,6 +788,11 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::StickMouseMode
+            | Target::StickMouseSens
+            | Target::EvenPacing
             | Target::Language => {}
         }
     }

@@ -171,12 +171,73 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    // When the F10 overlay menu is open, let the mouse hover rows, click tabs/items, scroll, and go back!
+    if crate::settings::is_open() {
+        let norm_of = |lp: LPARAM| -> Option<(f32, f32)> {
+            let mut r = RECT::default();
+            if hwnd.is_null() || unsafe { wm::GetClientRect(hwnd, &mut r) } == 0 {
+                return None;
+            }
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            if w <= 0 || h <= 0 {
+                return None;
+            }
+            let x = (lp & 0xffff) as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as i16 as i32;
+            Some((
+                ((x - r.left) as f32 / w as f32).clamp(0.0, 1.0),
+                ((y - r.top) as f32 / h as f32).clamp(0.0, 1.0),
+            ))
+        };
+        match message {
+            wm::WM_MOUSEMOVE => {
+                if let Some((nx, ny)) = norm_of(lparam) {
+                    crate::settings::mouse_hover(nx, ny);
+                }
+                return Some(0);
+            }
+            wm::WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16) as i16;
+                if delta > 0 {
+                    crate::settings::pulse(crate::settings::UP);
+                } else if delta < 0 {
+                    crate::settings::pulse(crate::settings::DOWN);
+                }
+                return Some(0);
+            }
+            wm::WM_LBUTTONDOWN => {
+                if let Some((nx, ny)) = norm_of(lparam) {
+                    crate::settings::mouse_click(nx, ny);
+                } else {
+                    crate::settings::pulse(crate::settings::CONFIRM);
+                }
+                return Some(0);
+            }
+            wm::WM_RBUTTONDOWN => {
+                crate::settings::pulse(crate::settings::BACK);
+                return Some(0);
+            }
+            wm::WM_XBUTTONDOWN => {
+                let xbtn = ((wparam >> 16) & 0xffff) as u16;
+                if xbtn == 1 {
+                    crate::settings::pulse(crate::settings::PREV_PAGE);
+                } else if xbtn == 2 {
+                    crate::settings::pulse(crate::settings::NEXT_PAGE);
+                }
+                return Some(0);
+            }
+            _ => {}
+        }
+    }
     match message {
         wm::WM_INPUT if mnk::wants_raw_input() => {
             mnk::on_raw_input(lparam);
             return Some(0);
         }
-        wm::WM_MOUSEWHEEL if !crate::settings::is_open() => {
+        wm::WM_MOUSEMOVE if !mnk::mouse_captured() && mnk::wants_raw_input() => {
+            mnk::on_mouse_move(hwnd, lparam);
+        }
+        wm::WM_MOUSEWHEEL => {
             mnk::on_wheel(wparam);
             return Some(0);
         }
@@ -193,7 +254,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONUP | wm::WM_RBUTTONDOWN | wm::WM_RBUTTONUP | wm::WM_MBUTTONDOWN
         | wm::WM_MBUTTONUP => {
-            if mnk::on_button(message) {
+            if mnk::on_button(hwnd, message, lparam) {
                 return Some(0);
             }
         }
@@ -203,6 +264,10 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
         wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
+            mnk::VK_STICK_MODE => {
+                mnk::toggle_stick_mode();
+                return Some(0);
+            }
             mnk::VK_TOGGLE => {
                 mnk::toggle_capture();
                 return Some(0);

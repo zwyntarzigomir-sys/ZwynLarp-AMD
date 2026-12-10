@@ -219,24 +219,61 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
+/// Detects the host primary monitor's physical pixel resolution (DPI-aware),
+/// snapped to a standard display size (`1920x1080`, `2560x1440`, `3840x2160`,
+/// or exact monitor size when >= 1280x720) so the swap chain matches the monitor,
+/// avoids 4K oversized compositing on 1080p/1440p screens, and keeps `ALLOW_TEARING` active.
+fn detect_host_display_size() -> (u32, u32) {
+    if let Ok(val) = std::env::var("LARP_DISPLAY_SIZE") {
+        if let Some((w, h)) = val.trim().split_once(['x', 'X'])
+            && let (Ok(w), Ok(h)) = (w.trim().parse::<u32>(), h.trim().parse::<u32>())
+            && w >= 1280
+            && h >= 720
+        {
+            return (w, h);
+        }
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const PER_MONITOR_V2: isize = -4;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    // SAFETY: per-thread DPI context query around `GetSystemMetrics`, restored immediately.
+    let (mw, mh) = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR_V2);
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        (w, h)
+    };
+    if mw >= 1280 && mh >= 720 {
+        // Snap common 16:9 / ultrawide heights cleanly; never exceed monitor bounds
+        // so `host.rs` `oversized` stays false and `ALLOW_TEARING` stays enabled!
+        match (mw as u32, mh as u32) {
+            (w, h) if w >= 3840 && h >= 2160 => (3840, 2160),
+            (w, h) => (w, h),
+        }
+    } else {
+        (1920, 1080)
+    }
+}
+
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
-        tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
+        let size = detect_host_display_size();
+        tracing::info!(width = size.0, height = size.1, "display: native host mode reported to the title");
         size
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+/// The console's mode list: 60 Hz and 120 Hz at the host display's native size
+/// (the title looks for a 120 Hz mode to allow sub-16.67 ms frame intervals).
 extern "system" fn modes(
     _: This,
     _format: u32,
@@ -249,26 +286,45 @@ extern "system" fn modes(
         return E_INVALIDARG;
     };
     if out.is_null() {
-        *count = 1;
+        *count = 2;
         return S_OK;
     }
     if *count < 1 {
         return MORE_DATA;
     }
-    *count = 1;
     let (width, height) = display_size();
-    let mode = Mode {
+    let m60 = Mode {
         width,
         height,
         refresh: [60, 1],
         format: 0,
-        scanlines: 1, // progressive
+        scanlines: 1,
         scaling: 0,
         flags: 0,
     };
-    // SAFETY: checked non-null; room for `count` >= 1 modes.
-    unsafe { out.write(mode) };
-    S_OK
+    let m120 = Mode {
+        width,
+        height,
+        refresh: [120, 1],
+        format: 0,
+        scanlines: 1,
+        scaling: 0,
+        flags: 0,
+    };
+    if *count >= 2 {
+        *count = 2;
+        // SAFETY: checked non-null; caller supplied room for at least 2 modes.
+        unsafe {
+            out.write(m60);
+            out.add(1).write(m120);
+        }
+        S_OK
+    } else {
+        *count = 1;
+        // SAFETY: checked non-null; room for 1 mode.
+        unsafe { out.write(m120) };
+        MORE_DATA
+    }
 }
 
 /// IUnknown 3, object 4, output 15 (12 as on PC, then 3 console ones).

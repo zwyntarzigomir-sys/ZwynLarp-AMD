@@ -62,6 +62,16 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// Mouse camera sensitivity multiplier (1.0 = default) (`larp_hle` `mnk`).
+    MouseSensitivity,
+    /// Invert vertical mouse look (`larp_hle` `mnk`): 0 off, 1 on.
+    MouseInvertY,
+    /// F5 minigame direct Right-Stick mouse mode (`larp_hle` `mnk`): 0 off, 1 on.
+    StickMouseMode,
+    /// Minigame stick mouse speed multiplier (`larp_hle` `mnk`).
+    StickMouseSens,
+    /// Even frame pacing (`larp_gpu::frame`): 0 off, 1 on.
+    EvenPacing,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -88,6 +98,11 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
+            Target::MouseSensitivity => Some("1.0x"),
+            Target::MouseInvertY => Some("off"),
+            Target::StickMouseMode => Some("off (F5)"),
+            Target::StickMouseSens => Some("1.0x"),
+            Target::EvenPacing => Some("on"),
         }
     }
 
@@ -108,6 +123,11 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::DarnerMouse
+            | Target::MouseSensitivity
+            | Target::MouseInvertY
+            | Target::StickMouseMode
+            | Target::StickMouseSens
+            | Target::EvenPacing
             | Target::Language => false,
         }
     }
@@ -158,6 +178,8 @@ pub enum Page {
     Picture,
     /// Fields the title reads whose effect on this host is not known.
     Untested,
+    /// ZwynLarp-AMD PC mouse, minigame stick mode, and live pacing controls.
+    Controls,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -361,9 +383,16 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: 2x (1), 3x (2), 4x (3), 6x (5) or 8x (7) via AMD FSR Optical Flow + ZwynMFG motion warp. Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[
+            c("off", 0.0),
+            c("2x", 1.0),
+            c("3x", 2.0),
+            c("4x", 3.0),
+            c("6x", 5.0),
+            c("8x", 7.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -605,4 +634,71 @@ pub const SETTINGS: &[Setting] = &[
     untested("vrs_enabled", "Variable-rate shading", "Variable-rate shading.", 0x619, Kind::Bool, SWITCH, When::Now),
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
+    Setting {
+        key: "mouse_sensitivity",
+        page: Page::Controls,
+        label: "Mouse sensitivity",
+        about: "1:1 mouse camera speed multiplier (saved automatically; [ and ] also adjust live).",
+        target: Target::MouseSensitivity,
+        choices: &[
+            c("0.3x", 0.3),
+            c("0.5x", 0.5),
+            c("0.75x", 0.75),
+            c("1.0x", 1.0),
+            c("1.25x", 1.25),
+            c("1.5x", 1.5),
+            c("2.0x", 2.0),
+            c("2.5x", 2.5),
+            c("3.0x", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "mouse_invert_y",
+        page: Page::Controls,
+        label: "Invert mouse Y",
+        about: "Inverts vertical mouse look direction for both 3D camera and minigame stick mode.",
+        target: Target::MouseInvertY,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "minigame_stick_mode",
+        page: Page::Controls,
+        label: "Minigame stick mode (F5)",
+        about: "Routes mouse motion directly to Right Stick for boat washing, pool, and minigames. Press F5 in-game to toggle anytime.",
+        target: Target::StickMouseMode,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "stick_mouse_sens",
+        page: Page::Controls,
+        label: "Minigame stick speed",
+        about: "Mouse sensitivity multiplier in F5 Minigame Stick Mode (boat pressure-washer, pool cue, turrets).",
+        target: Target::StickMouseSens,
+        choices: &[
+            c("0.5x", 0.5),
+            c("0.75x", 0.75),
+            c("1.0x", 1.0),
+            c("1.5x", 1.5),
+            c("2.0x", 2.0),
+            c("3.0x", 3.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "even_pacing",
+        page: Page::Controls,
+        label: "Even frame pacing",
+        about: "Keeps frames evenly spaced for smoother XeSS / FSR frame generation (reduces catch-up judder).",
+        target: Target::EvenPacing,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
 ];

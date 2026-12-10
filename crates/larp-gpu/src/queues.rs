@@ -82,23 +82,10 @@ pub(crate) const COMPUTE: usize = 1;
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_DIRECT;
 
 /// The title's queue kind (`D3D12_COMMAND_LIST_TYPE`: 2 compute) as the
-/// host queue its submissions run on.
-pub(crate) fn for_kind(kind: u32) -> usize {
-    if kind == 2 && !one() { COMPUTE } else { GRAPHICS }
-}
-
-/// `LARP_ONE_QUEUE=1`: the title's compute queues' submissions run on
-/// the graphics host queue too, in the order they are submitted, to tell
-/// whether a fault needs the two queues.
-fn one() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ONE_QUEUE").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("host queues: one (LARP_ONE_QUEUE=1); the title's compute queues' submissions run on the graphics host queue");
-        }
-        on
-    })
+/// host queue its submissions run on (always dual-queue Graphics + Compute).
+#[inline(always)]
+pub(crate) const fn for_kind(kind: u32) -> usize {
+    if kind == 2 { COMPUTE } else { GRAPHICS }
 }
 
 /// The other host queue.

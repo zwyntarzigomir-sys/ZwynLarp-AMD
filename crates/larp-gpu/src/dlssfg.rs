@@ -101,8 +101,8 @@ use crate::object::This;
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const NGX_FEATURE_FRAME_GENERATION: i32 = 11;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (an 8x rate with ZwynMFG).
+const MOST_GENERATED: u32 = 7;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -122,9 +122,11 @@ const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOU
 /// run.
 const FAILURES_TO_GIVE_UP: u32 = 8;
 
-/// The frames FSR generates to one of the title's: the one between two of
-/// them (`frame-interpolation.md`).
-const FSR_MOST: u32 = 1;
+/// The frames FSR + ZwynMFG generates to one of the title's: 1 under AMD's external
+/// proxy swap chain, or up to `MOST_GENERATED` (8x) under our pacer + ZwynMFG warp.
+fn fsr_most() -> u32 {
+    if crate::fsrfg::proxy_asked() { 1 } else { MOST_GENERATED }
+}
 
 /// What generates the frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,7 +439,7 @@ fn available_fsr() -> Result<u32, String> {
         return Err("AMD's FidelityFX runtime offers no frame generation on this card".to_owned());
     }
     let _ = FSR_VERSIONS.set(versions);
-    Ok(FSR_MOST)
+    Ok(fsr_most())
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -889,6 +891,10 @@ static STAMPED: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] 
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     kept: ID3D12Resource,
+    /// Previous title frame's HUD-less scene (`t = 0.0`) for ZwynMFG multi-frame synthesis.
+    prev_scene: ID3D12Resource,
+    /// AMD FSR 3.1.6 optical-flow midpoint frame (`t = 0.5`) for ZwynMFG `3x..8x` synthesis.
+    fsr_mid: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     /// The proxy reads this at Present, after the prepare list has run.
     proxy_hudless: Option<ID3D12Resource>,
@@ -1268,6 +1274,8 @@ impl Presenting {
             ..Default::default()
         };
         let kept = texture(&desc, PICTURE_REST)?;
+        let prev_scene = texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?;
+        let fsr_mid = texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         let proxy_hudless = if let Some(source) = proxy_hudless {
             // SAFETY: a live copy of the title's picture before the UI composite.
@@ -1287,7 +1295,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, proxy_hudless, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, prev_scene, fsr_mid, generated, proxy_hudless, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -1837,12 +1845,20 @@ fn queue_shown(
                     }
                     Of::Fsr(context) => {
                         let [right, up, forward, position] = view.axes();
+                        let multi = !amd_path && each > 1 && pictures.generated.len() == each as usize;
+                        if multi {
+                            list.ResourceBarrier(&[transition(
+                                &pictures.fsr_mid,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            )]);
+                        }
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: &pictures.kept,
-                            output: pictures.generated.first(),
+                            output: if multi { Some(&pictures.fsr_mid) } else { pictures.generated.first() },
                             rect,
                             format,
                             render: inputs.render,
@@ -1863,6 +1879,153 @@ fn queue_shown(
                             },
                         };
                         failure = context.generate(list, &frame).err();
+
+                        if multi {
+                            list.ResourceBarrier(&[transition(
+                                &pictures.fsr_mid,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                            if failure.is_none() {
+                                let curr_scene = hudless.as_ref().unwrap_or(&pictures.kept);
+                                if reset {
+                                    list.ResourceBarrier(&[transition(
+                                        &pictures.fsr_mid,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    )]);
+                                    for g in &pictures.generated {
+                                        list.ResourceBarrier(&[transition(
+                                            g,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_COPY_DEST,
+                                        )]);
+                                        list.CopyResource(g, &pictures.fsr_mid);
+                                        list.ResourceBarrier(&[transition(
+                                            g,
+                                            D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        )]);
+                                    }
+                                    list.ResourceBarrier(&[transition(
+                                        &pictures.fsr_mid,
+                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    )]);
+                                } else {
+                                    for (k, g) in pictures.generated.iter().enumerate() {
+                                        let t = (k as f32 + 1.0) / (each as f32 + 1.0);
+                                        if (t - 0.5).abs() < 1e-4 {
+                                            list.ResourceBarrier(&[
+                                                transition(
+                                                    &pictures.fsr_mid,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                ),
+                                                transition(
+                                                    g,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                                ),
+                                            ]);
+                                            list.CopyResource(g, &pictures.fsr_mid);
+                                            list.ResourceBarrier(&[
+                                                transition(
+                                                    &pictures.fsr_mid,
+                                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                ),
+                                                transition(
+                                                    g,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                ),
+                                            ]);
+                                        } else {
+                                            let (tex_a, tex_b, u_interp, second_half) = if t < 0.5 {
+                                                (&pictures.prev_scene, &pictures.fsr_mid, t * 2.0, false)
+                                            } else {
+                                                (&pictures.fsr_mid, curr_scene, (t - 0.5) * 2.0, true)
+                                            };
+                                            let args = crate::mfg_warp::WarpArgs {
+                                                tex_a,
+                                                tex_b,
+                                                vectors: &inputs.copies.vectors,
+                                                depth: &inputs.copies.depth,
+                                                curr_ui: &pictures.kept,
+                                                curr_hudless: hudless.as_ref(),
+                                                output: g,
+                                                out_size: size,
+                                                out_format: format,
+                                                render_size: inputs.render,
+                                                vectors_size: inputs.vectors_size,
+                                                vectors_scale: inputs.vectors_scale,
+                                                vectors_at_output: inputs.vectors_at_output,
+                                                depth_inverted: inputs.depth_inverted,
+                                                u_interp,
+                                                second_half,
+                                            };
+                                            if !crate::mfg_warp::record(host, list, &args) {
+                                                list.ResourceBarrier(&[
+                                                    transition(
+                                                        &pictures.fsr_mid,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                    ),
+                                                    transition(
+                                                        g,
+                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    ),
+                                                ]);
+                                                list.CopyResource(g, &pictures.fsr_mid);
+                                                list.ResourceBarrier(&[
+                                                    transition(
+                                                        &pictures.fsr_mid,
+                                                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                    ),
+                                                    transition(
+                                                        g,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST,
+                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                                    ),
+                                                ]);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !amd_path && failure.is_none() {
+                            let curr_scene = hudless.as_ref().unwrap_or(&pictures.kept);
+                            list.ResourceBarrier(&[
+                                transition(
+                                    curr_scene,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                ),
+                                transition(
+                                    &pictures.prev_scene,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                ),
+                            ]);
+                            list.CopyResource(&pictures.prev_scene, curr_scene);
+                            list.ResourceBarrier(&[
+                                transition(
+                                    curr_scene,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ),
+                                transition(
+                                    &pictures.prev_scene,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ),
+                            ]);
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2065,7 +2228,17 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let rem = at - now;
+                    const SPIN_WINDOW: Duration = Duration::from_micros(1_200);
+                    if rem > SPIN_WINDOW {
+                        WAITING.wait_timeout(presenting, rem - SPIN_WINDOW).unwrap_or_else(|e| e.into_inner()).0
+                    } else {
+                        drop(presenting);
+                        while Instant::now() < at {
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    }
                 } else {
                     // [`SHOWING`] first; what waits may have been let go
                     // meanwhile.
