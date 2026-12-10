@@ -1523,13 +1523,13 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
         pad.buttons |= RIGHT_STICK;
     }
     if seat == VehicleSeat::Driver {
-        if !wheel {
-            if rmb {
-                pad.buttons |= LEFT_SHOULDER;
-            }
-            if lmb {
-                pad.buttons |= RIGHT_SHOULDER;
-            }
+        // Hotfix (v4.6.4.1): Do NOT map RMB -> LEFT_SHOULDER while driving.
+        // Holding LB opens the radial weapon selector (`hud_quick_select`), which
+        // flips `wheel = true`, immediately releasing LB on the next poll and
+        // causing the weapon wheel to rapidly flicker open/closed while RMB is held.
+        // Use Tab (bound to LB) to open the weapon wheel cleanly.
+        if !wheel && lmb {
+            pad.buttons |= RIGHT_SHOULDER;
         }
     } else {
         pad.left_trigger = if rmb { 1.0 } else { 0.0 };

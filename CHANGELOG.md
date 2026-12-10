@@ -1,3 +1,11 @@
+# ZwynLarp-AMD v4.6.4.1 (Hotfix)
+
+## Fixed
+
+- **Controls (RMB weapon wheel flicker):** Fixed a feedback loop when holding Right Mouse Button (`RMB`) while driving (`VehicleSeat::Driver`) where `RMB` sent `LB` (`LEFT_SHOULDER`) inside an `if !wheel` guard, causing the radial weapon selector (`hud_quick_select`) to rapidly and cyclically open and close. `RMB` no longer triggers `LB` while driving; use `Tab` (bound to `LB`) to open the weapon wheel cleanly.
+
+---
+
 # ZwynLarp-AMD v4.6.4
 
 ## Launcher
