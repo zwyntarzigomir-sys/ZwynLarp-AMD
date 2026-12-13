@@ -303,6 +303,8 @@ function Load-Settings {
     try {
         foreach ($key in $fields.Keys) {
             $value = switch ($key) {
+                old_gpu { Get-Value $opts $key 'off' }
+                rt_mode { Get-Value $opts $key 'auto' }
                 console { if ($console -in 'x','s') { $console } else { 'x' } }
                 fg { Get-Fg $opts $picture }
                 frame_rate {
@@ -393,6 +395,8 @@ Add-Setting 'Picture' 'fg' 'virtual' '' 'Frame generation' 'Radeon supports up t
 Add-Setting 'Picture' 'texture_detail' 'picture' 'picture' 'Texture detail' 'Lower this if video memory runs low.' ([ordered]@{ default='Auto'; full='Full'; '1 level down'='One level down'; '2 levels down'='Two levels down' })
 Add-Setting 'Picture' 'borderless' 'picture' 'picture' 'Borderless window' '' $toggle
 Add-Setting 'Picture' 'motion_blur' 'picture' 'picture' 'Motion blur' '' $toggle
+Add-Setting 'Performance' 'old_gpu' 'options' '' 'Old GPUs' 'Experimental mesh emulation for GPUs without mesh shaders. Forces DXR off.' ([ordered]@{ off='Off (native mesh)'; on='On (compute + vertex)' })
+Add-Setting 'Performance' 'rt_mode' 'options' '' 'Ray tracing (DXR)' 'On requests DXR when supported. Also available in F10. Restart to apply.' ([ordered]@{ auto='Auto'; on='On'; off='Off' })
 Add-Setting 'Performance' 'console' 'virtual' '' 'Console profile' 'Series S can reduce load. Series X targets higher detail.' ([ordered]@{ x='Xbox Series X'; s='Xbox Series S' })
 Add-Setting 'Performance' 'frame_rate' 'picture' 'picture' 'Frame-rate target' 'Base frame rate before frame generation.' ([ordered]@{ default='Auto'; '30'='30 FPS'; '40'='40 FPS'; '60'='60 FPS' })
 Add-Setting 'Performance' 'compile_threads' 'options' '' 'Shader compilation threads' 'Fewer threads leave Windows more CPU time at startup.' ([ordered]@{ default='Auto'; '2'='2'; '4'='4'; '6'='6'; '8'='8'; max='All threads' })
@@ -401,9 +405,27 @@ Add-Setting 'Performance' 'antilag2' 'options' '' 'AMD Anti-Lag 2' 'Larp may pau
 Add-Setting 'Controls' 'darner_mouse' 'options' '' 'Mouse controls' 'Press F6 to toggle mouse capture.' $toggle
 Add-Setting 'Controls' 'prompts' 'options' '' 'Button prompts' '' ([ordered]@{ auto='Auto'; keys='Keyboard'; xbox='Xbox'; playstation='PlayStation' })
 
+function Update-GpuOptions {
+    $legacy = (Get-Choice 'old_gpu') -eq 'on'
+    $rt = $fields['rt_mode'].Control
+    $rt.IsEnabled = !$legacy
+    $rt.Items[0].Content = if ($legacy) { 'Off (Old GPUs)' } else { 'Auto' }
+    $rt.Items[1].Content = if ($legacy) { 'Off (Old GPUs)' } else { 'On' }
+}
+$fields['old_gpu'].Control.Add_SelectionChanged({ Update-GpuOptions })
 Load-Settings
 if ($SelfTest) {
-    if ($fields.Count -ne 14) { throw 'Unexpected number of settings' }
+    if ($fields.Count -ne 16) { throw 'Unexpected number of settings' }
+    Set-Choice 'rt_mode' 'on'
+    Set-Choice 'old_gpu' 'on'
+    if ($fields['rt_mode'].Control.SelectedItem.Content -ne 'Off (Old GPUs)') { throw 'DXR override label failed' }
+    if ($fields['rt_mode'].Control.IsEnabled) { throw 'Legacy override failed' }
+    Set-Choice 'old_gpu' 'off'
+    if (!$fields['rt_mode'].Control.IsEnabled) { throw 'Native override failed' }
+    if ((Get-Choice 'rt_mode') -ne 'on' -or $fields['rt_mode'].Control.SelectedItem.Content -ne 'On') { throw 'DXR preference failed' }
+    Set-Choice 'rt_mode' 'off'
+    if ((Get-Choice 'rt_mode') -ne 'off') { throw 'DXR off failed' }
+    Load-Settings
     $sample = '[picture]' + $nl + 'resolution = 1920x1080 ; keep' + $nl + '[controls]' + $nl
     $sample = Set-Value $sample 'resolution' '2560x1440' 'picture'
     $sample = Set-Value $sample 'upscaler' 'off' 'picture'

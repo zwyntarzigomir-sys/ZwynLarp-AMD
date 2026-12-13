@@ -312,14 +312,19 @@ pub(crate) fn handle_shape(key: &[u32; 14], first: u32) -> Option<Arc<Shape>> {
 /// they meet.
 fn union(mut all: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     all.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-    for (at, len) in all {
-        match out.last_mut() {
-            Some((a, l)) if *a + *l >= at => *l = (*l).max(at + len - *a),
-            _ => out.push((at, len)),
+    all.dedup_by(|next, last| {
+        if last.0 + last.1 < next.0 {
+            return false;
         }
-    }
-    out
+        last.1 = last.1.max(next.0 + next.1 - last.0);
+        true
+    });
+    all
+}
+
+#[test]
+fn texture_runs_use_lengths_not_endpoints() {
+    assert_eq!(union(vec![(20, 2), (8, 5), (6, 2), (9, 1), (5, 1)]), [(5, 8), (20, 2)]);
 }
 
 /// The hash of the runs of `bytes`: of all of them as one when they are a

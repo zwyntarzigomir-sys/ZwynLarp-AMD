@@ -34,7 +34,8 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -78,8 +79,31 @@ static const uint SPLIT = 2;
 // budget was) every atomic crosses the bus on a card of its own.
 groupshared uint costs[64];
 groupshared uint fits[64];
+#ifdef DIAGNOSTICS
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
+uint3 clamp_dispatch(uint3 given, bool split) {
+    uint3 g = min(given, uint3(65535u, 65535u, 65535u));
+    if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        g.x = given.x;
+    }
+    if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
+        g = uint3(0, 0, 0);
+    }
+    return g;
+}
+
+void store_split(uint at, uint3 groups) {
+    for (uint part = 0; part < SPLIT; part++) {
+        uint before = part * 65535u;
+        uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
+        dst_args[at + part * 3u] = x;
+        dst_args[at + part * 3u + 1u] = groups.y;
+        dst_args[at + part * 3u + 2u] = groups.z;
+    }
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -89,6 +113,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // tag of a program whose record did. No record is active then: nothing
     // else is charged or written.
     if ((has_count & 8u) != 0) {
+#ifdef DIAGNOSTICS
         if (id.x == 0) {
             uint at = args_offset / 4u;
             uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
@@ -99,9 +124,41 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             InterlockedMax(budget[8], given.x, was);
         }
-        eff_count = 0;
+#endif
+        return;
     }
     bool split = (has_count & 4u) != 0;
+    if (split && (has_count & 9u) == 0 && kind == 2u && records == 1u) {
+        if (id.x == 0) {
+            uint at = args_offset / 4u;
+            uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+            uint3 groups = clamp_dispatch(given, true);
+            uint cost = groups.x * groups.y * groups.z * 64u;
+            if (cost != 0u) {
+                uint before;
+                InterlockedOr(budget[0], 0u, before);
+                while (before < BUDGET) {
+                    uint next = before + min(cost, BUDGET - before);
+                    uint prev;
+                    InterlockedCompareExchange(budget[0], before, next, prev);
+                    if (prev == before) break;
+                    before = prev;
+                }
+                if (before >= BUDGET || BUDGET - before < cost) {
+                    groups = uint3(0, 0, 0);
+                }
+            }
+#ifdef DIAGNOSTICS
+            uint noted;
+            InterlockedAdd(budget[6], 1u, noted);
+            if (any(groups != given)) {
+                InterlockedAdd(budget[5], 1u, noted);
+            }
+#endif
+            store_split(0u, groups);
+        }
+        return;
+    }
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
@@ -113,13 +170,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
     uint cost = 0;
+#ifdef DIAGNOSTICS
     uint asked = 0;
+#endif
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#ifdef DIAGNOSTICS
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
@@ -136,16 +197,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
-        }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
-        }
+        uint3 g = clamp_dispatch(given, split);
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
@@ -158,13 +210,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
         }
+#ifdef DIAGNOSTICS
         asked = g.x;
+#endif
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#ifdef DIAGNOSTICS
     if (active && rkind > 2) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -173,6 +228,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -210,15 +266,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
+#ifdef DIAGNOSTICS
     if (gi == 0 && n > 0) {
         uint was;
         InterlockedMax(budget[1], largest_asked, was);
         InterlockedAdd(budget[2], all_asked, was);
     }
+#endif
     if (!active) {
         return;
     }
     bool over = fits[gi] == 0;
+#ifdef DIAGNOSTICS
     {
         // Diagnostics, budget words 5 and 6: the records whose counts
         // leave here other than the title wrote them (5), all (6).
@@ -236,6 +295,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], 1u, noted);
         }
     }
+#endif
     if (rkind <= 1) {
         if (over) {
             draw_counts = uint2(0, 0);
@@ -250,13 +310,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
-            for (uint part = 0; part < SPLIT; part++) {
-                uint before = part * 65535u;
-                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
-                dst_args[dst_at + part * 3u] = x;
-                dst_args[dst_at + part * 3u + 1u] = groups.y;
-                dst_args[dst_at + part * 3u + 2u] = groups.z;
-            }
+            store_split(dst_at, groups);
             return;
         }
         dst_args[dst_at] = groups.x;
@@ -312,17 +366,22 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    let defines = [
+        #[cfg(feature = "diagnostics")]
+        D3D_SHADER_MACRO { Name: s!("DIAGNOSTICS"), Definition: s!("1") },
+        D3D_SHADER_MACRO::default(),
+    ];
+    // SAFETY: the source, macro array and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            Some(defines.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),

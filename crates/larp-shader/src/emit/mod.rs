@@ -110,6 +110,31 @@ mod counted;
 pub mod host;
 pub mod key;
 mod lower;
+mod mesh_emul;
+pub use lower::host_mesh_shaders;
+
+/// Disable DXR substitution as well as the host acceleration-structure builder.
+pub fn host_ray_queries() -> bool {
+    configure_ray_queries(None)
+}
+
+/// Freeze the mode before translating or caching shaders. Standalone runs
+/// can supply the saved F10 setting when no launcher override is present.
+pub fn configure_ray_queries(saved: Option<bool>) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| host_mesh_shaders() && match std::env::var("LARP_RT").as_deref() {
+        Ok("off") => false,
+        Ok("on" | "auto") => true,
+        _ => saved.unwrap_or(true),
+    })
+}
+
+/// The mesh layout accompanies the translated program in memory only.
+pub fn is_mesh_program(bytes: &[u8]) -> bool {
+    Container::parse(bytes).and_then(|c| translated_program(&c)).is_ok_and(|p| p.stage == HwStage::Ms)
+}
+pub use mesh_emul::{MeshEmulation, mesh_emul_vs, bary_pass_gs, ps_needs_bary_gs};
+pub use shader::{SLOT_MESH_VERTS, SLOT_MESH_PRIMS, USER_MESH_MAX_GROUPS};
 mod made;
 mod own_bits;
 mod rect;
@@ -237,6 +262,7 @@ pub fn container_digest(container: &[u8]) -> [u8; 16] {
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
+    pub mesh_emul: Option<MeshEmulation>,
     pub stage: HwStage,
     /// The DXIL container, hashed as D3D12 expects.
     pub dxil: Vec<u8>,
@@ -352,7 +378,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    if host_ray_queries() && let Some(q) = sites::substituted(&c, &native, &p) {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -396,6 +422,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
     Ok(HostShader {
+        mesh_emul: None,
         stage: HwStage::Ps,
         dxil: s.finish(),
         user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
@@ -1207,6 +1234,7 @@ fn emit_program(
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
     let shader = HostShader {
+        mesh_emul: l.mesh_emul,
         stage: native.stage,
         dxil: l.dxil,
         user_data: l.user_data,

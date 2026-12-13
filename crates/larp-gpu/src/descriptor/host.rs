@@ -366,6 +366,15 @@ pub(super) fn title_end(size: u32) -> u32 {
     size.saturating_sub(2 + SINGLES + STAGED)
 }
 
+// Count attempted out-of-range mirrors separately from heap capacity.
+// Never move the fixed null, single and staging slots used by replacement shaders.
+static PAST_LIMIT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn take_past_limit() -> [u64; 2] {
+    PAST_LIMIT.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
 /// none), and the writes at or past the host's title slots.
 #[cfg(feature = "diagnostics")]
@@ -1722,10 +1731,15 @@ impl HostHeap {
             }
         }
         if index >= self.count {
+            if !self.sampler {
+                PAST_LIMIT[usize::from(for_draw)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+            if index > HIGHEST.load(std::sync::atomic::Ordering::Relaxed)
+                && HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index
+            {
                 tracing::warn!(
                     index,
                     count = self.count,
@@ -2532,6 +2546,54 @@ fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     }
 }
 
+// The lifetime count is not a count of unique resources. Count calls
+// per reporting window too, without logging from recording threads.
+static REJECTED: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+fn refusal_bucket(uav: bool, why: u8) -> usize {
+    use buffer_null as w;
+    let index = match why {
+        w::NO_ELEMENTS => 0,
+        w::PAST_END => 1,
+        w::TYPELESS => 2,
+        w::RAW_REFUSED => 3,
+        _ => 4,
+    };
+    usize::from(uav) * 5 + index
+}
+
+fn rejected(uav: bool, why: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    REJECTED[refusal_bucket(uav, why)].fetch_add(1, Relaxed);
+    REFUSED_VIEWS.fetch_add(1, Relaxed);
+}
+
+pub(crate) fn report_rejected(frames: u32) {
+    let counts = REJECTED.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let total = counts.iter().sum::<u64>();
+    if total != 0 {
+        let [srv_empty, srv_bounds, srv_typeless, srv_raw, srv_other,
+             uav_empty, uav_bounds, uav_typeless, uav_raw, uav_other] = counts;
+        tracing::info!(total, per_frame = total as f64 / f64::from(frames.max(1)),
+            srv_empty, srv_bounds, srv_typeless, srv_raw, srv_other,
+            uav_empty, uav_bounds, uav_typeless, uav_raw, uav_other, "buffer refusals this window");
+    }
+}
+
+#[test]
+fn refusal_buckets_distinguish_empty_from_out_of_bounds() {
+    use buffer_null as w;
+    for (i, why) in [w::NO_ELEMENTS, w::PAST_END, w::TYPELESS, w::RAW_REFUSED, w::REFUSED].into_iter().enumerate() {
+        assert_eq!(refusal_bucket(false, why), i);
+        assert_eq!(refusal_bucket(true, why), i + 5);
+    }
+    assert_eq!(refusal(DXGI_FORMAT_R32_TYPELESS, 0, 0, true, 4, 64), w::NO_ELEMENTS);
+    assert_eq!(refusal(DXGI_FORMAT_R32_TYPELESS, 16, 1, true, 4, 64), w::PAST_END);
+    assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 64));
+    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 64));
+}
+
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
 /// named as `crate::nullviews` names it). Told at each doubling of the
 /// distinct views of a kind.
@@ -2679,6 +2741,14 @@ fn buffer_srv(
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
+    // The host requires a nonzero count. No conversion below can add
+    // elements to an empty SRV, so skip the shadow and alias lookups.
+    // SAFETY: buffer_srv receives a buffer descriptor.
+    if unsafe { desc.Anonymous.Buffer.NumElements } == 0 {
+        rejected(false, buffer_null::NO_ELEMENTS);
+        null_buffer(buffer_null::NO_ELEMENTS);
+        return None;
+    }
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(buffer_null::NO_COPY);
         return None;
@@ -2839,8 +2909,8 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        rejected(false, why);
         left_null(why, false, address, len, element, first);
         null_buffer(why);
         once!(
@@ -2890,6 +2960,14 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
+    // Empty raw UAVs cannot be submitted to D3D12. Preserve the null
+    // binding without resolving a shadow and setting up a rejected view.
+    // SAFETY: this path receives a buffer UAV.
+    if unsafe { desc.Anonymous.Buffer.NumElements } == 0 {
+        rejected(true, w::NO_ELEMENTS);
+        null_buffer(w::NO_ELEMENTS);
+        return None;
+    }
     let Some(shadow) = crate::shadow::found(address, len) else {
         null_buffer(w::NO_COPY);
         return None;
@@ -2952,8 +3030,8 @@ fn buffer_uav(
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
-        REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
+        rejected(true, why);
         left_null(why, true, address, len, element, first);
         null_buffer(why);
         once!(

@@ -55,6 +55,7 @@ pub(crate) extern "system" fn create(
 }
 
 fn set_event(event: usize) {
+    crate::framewaits::note_signal(event, crate::framewaits::SignalSource::Fence);
     // SAFETY: the title passed an event handle.
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
@@ -81,9 +82,17 @@ pub(crate) fn value(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
+    crate::framewaits::note_fence_event(event as usize);
     let fence = fence(this);
+    if fence.value.load(Ordering::Acquire) >= value {
+        if !event.is_null() {
+            set_event(event as usize);
+        }
+        return S_OK;
+    }
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     if fence.value.load(Ordering::Acquire) >= value {
+        drop(waiters);
         if !event.is_null() {
             set_event(event as usize);
         }
@@ -117,16 +126,28 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    crate::framewaits::reached(this as usize, value);
+    let mut ready = [0usize; 8];
+    let mut count = 0;
+    let mut overflow = Vec::new();
     waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
+        if wanted > value {
+            return true;
         }
-        !reached
+        if count < ready.len() {
+            ready[count] = event;
+            count += 1;
+        } else {
+            overflow.push(event);
+        }
+        false
     });
+    drop(waiters);
+    crate::framewaits::reached(this as usize, value);
+    for event in ready[..count].iter().copied().chain(overflow) {
+        set_event(event);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::fence_set(event);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);

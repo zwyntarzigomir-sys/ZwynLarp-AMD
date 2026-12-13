@@ -201,7 +201,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
-            if r.is_none() {
+            if r.is_none() && larp_shader::emit::host_ray_queries() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
                      dispatches of the programs translated with host queries are dropped"
@@ -218,6 +218,10 @@ fn made() -> Option<&'static Ready> {
 }
 
 fn make_ready() -> Option<Ready> {
+    if !larp_shader::emit::host_ray_queries() {
+        tracing::info!("host ray tracing disabled by launcher settings");
+        return None;
+    }
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -1940,6 +1944,21 @@ fn heap_counts() -> [u64; 7] {
     }
     let h = |i: usize| H[i].load(Ordering::Relaxed);
     [host, empty, h(H_RETIRED), h(H_RUN), h(H_UNREADY), h(H_DISPATCHES), h(H_NONE_SHOWN)]
+}
+
+/// F10 reports actual initialization separately from the saved preference.
+pub fn ray_tracing_status() -> String {
+    if !larp_shader::emit::host_mesh_shaders() {
+        return "DXR off (Old GPUs)".into();
+    }
+    if !larp_shader::emit::host_ray_queries() {
+        return "DXR off".into();
+    }
+    match READY.get() {
+        Some(Some(_)) => "DXR ready",
+        Some(None) => "DXR unavailable on this device",
+        None => "DXR requested, not initialized",
+    }.into()
 }
 
 /// For the performance panel: the title's build calls the host has built so

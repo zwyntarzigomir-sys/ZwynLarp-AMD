@@ -1,14 +1,22 @@
-# ZwynLarp-AMD v4.6.4
+# ZwynLarp-AMD v4.6.5
 
 ZwynLarp is a Windows x64 compatibility layer for user-supplied Xbox Series game files. It is based on [larp-amd](https://github.com/iceboerg00/larp-amd) amd-4.6.1 and Darner. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Quick start
 
-1. Download `ZwynLarp-AMD-v4.6.4.zip` from [Releases](https://github.com/zwyntarzigomir-sys/ZwynLarp-AMD/releases).
+1. Download `ZwynLarp-AMD-v4.6.5.zip` from [Releases](https://github.com/zwyntarzigomir-sys/ZwynLarp-AMD/releases).
 2. Extract it into its own folder with room for the shader cache. Open `launcher.cmd` and choose the folder that contains `game_scarlett_master.exe`.
 3. Choose Graphics and Performance settings and select Play. `F9` opens the performance panel, `F10` opens in-game settings, and `F6` toggles mouse capture.
 
 The launcher saves its data next to itself. On supported versions of AMD Adrenalin, it also registers a per-user graphics profile. This registration backs up the local AMD database into `backup-adrenalin`. Set `ZWYN_ADRENALIN_PROFILE=off` in your environment to disable the integration. The game is launched through ZwynLarp.
+
+## Graphics compatibility
+
+Open **Performance** in the launcher or **F10 → Picture** to change **Ray tracing (DXR)**. Restart to apply the new selection. Auto and On use DXR on supported devices. Off disables hardware ray queries.
+
+**Old GPUs** enables experimental mesh emulation and forces DXR off. Leave it off on GPUs with native mesh shaders. The fallback still requires Shader Model 6.6 and enhanced barriers. See [compatibility and test limits](docs/older-gpus.md).
+
+The optional classic interface is available via `classic-launcher.cmd`. Its graphics controls are under **Graphics**.
 
 ## Build and package
 

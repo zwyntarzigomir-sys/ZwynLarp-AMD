@@ -1,3 +1,6 @@
+// Mesh fallback adapted and modified for ZwynLarp from VIctory-GTX1080Ti
+// https://github.com/Mikulovefirefly/VIctory-GTX1080Ti/tree/41dfb986d07f08f1e8daf89259f2183059d24fa4
+// GPL-3.0, see LICENSE and docs/older-gpus.md. Changes 2026-12-13.
 //! IR to DXIL, one machine instruction at a time (decision 0003).
 //!
 //! Every register dword is an `i32` (SCC an `i1`); float operations bitcast
@@ -55,6 +58,7 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    pub mesh_emul: Option<super::mesh_emul::MeshEmulation>,
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
@@ -361,6 +365,8 @@ struct Lower<'a> {
     /// Mesh with `LARP_MESH_COUNTS=exact` ([`mesh_counts_exact`]): the IR block whose first
     /// `s_barrier` is followed by the output counts, and the shared-memory dword the request
     /// is kept in (the next one: whether the request's own path exported a primitive).
+    mesh_group_id: Option<V>,
+    mesh_layout: Option<(Vec<u32>, u32)>,
     mesh_counts: Option<(usize, u32)>,
     /// With [`Lower::mesh_counts`]: the IR blocks the allocation request dominates, which the
     /// requesting thread alone runs; their exports are left out.
@@ -3022,7 +3028,7 @@ impl<'a> Lower<'a> {
             }
             // `LARP_MESH_COUNTS=exact`: the first block after the request that every thread
             // passes once, with a barrier ahead of every export the request does not dominate.
-            if mesh_counts_exact()
+            if host_mesh_shaders() && mesh_counts_exact()
                 && let [a] = alloc[..]
                 && s.lds_dwords + 2 <= MESH_GROUP_DWORDS
                 && let Some((all, once)) = every_thread_blocks(x.st).zip(once_per_thread(x.st))
@@ -3170,6 +3176,8 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             no_barrier,
+            mesh_group_id: None,
+            mesh_layout: None,
             mesh_counts,
             alloc_region,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -3802,6 +3810,41 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        let emul_mesh = self.s.mesh.is_some() && !host_mesh_shaders();
+        if emul_mesh {
+            if !self.s.prims.is_empty() {
+                return Err(unsupported(
+                    0,
+                    "emulated mesh shader with per-primitive outputs",
+                ));
+            }
+            self.mesh_layout = Some(super::mesh_emul::vertex_layout(&self.s.outputs));
+            // Guard against dispatches exceeding the scratch buffer's group
+            // capacity so an out-of-range group exits before touching UAVs.
+            let original = self.s.entry;
+            let limit = self.host_word(
+                RootType::Other(super::shader::USER_MESH_MAX_GROUPS),
+                0,
+                0,
+            );
+            let zero = self.s.m.i32(0);
+            let group = self.s.op(
+                original,
+                "groupId.i32",
+                Attr::ReadNone,
+                self.s.t.i32,
+                94,
+                &[zero],
+            );
+            self.mesh_group_id = Some(group);
+            let all = self.s.m.cmp(original, pred::EQ, limit, zero);
+            let inside = self.s.m.cmp(original, pred::IULT, group, limit);
+            let runs = self.s.m.bin(original, Bin::Or, all, inside);
+            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(original, Term::CondBr(runs, body, done));
+            self.s.m.terminate(done, Term::Ret);
+            self.s.entry = body;
+        }
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -3953,11 +3996,30 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        let mesh_emul = if emul_mesh {
+            let m = self.s.mesh.take().expect("emulated mesh");
+            let (_, vertex_dwords) = self
+                .mesh_layout
+                .take()
+                .unwrap_or_else(|| super::mesh_emul::vertex_layout(&self.s.outputs));
+            let outputs = std::mem::take(&mut self.s.outputs);
+            self.s.inputs.clear();
+            self.s.prims.clear();
+            Some(super::mesh_emul::MeshEmulation {
+                max_vertices: m.max_vertices,
+                max_primitives: m.max_primitives,
+                vertex_dwords,
+                outputs,
+            })
+        } else {
+            None
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
         };
         Ok(Lowered {
+            mesh_emul,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             wave_size,
@@ -4261,6 +4323,75 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            // Lower SV_Barycentrics to a synthetic interpolated float3 input
+            // (`LARP_BARY`) at an unused register row (30..=31 or any free
+            // row < 32), avoiding hardware BarycentricsSupported.
+            let is_bary = |e: &SigElement| {
+                e.name == super::shader::BARY_SEMANTIC || e.kind == 28
+            };
+            let id = match self
+                .s
+                .inputs
+                .iter()
+                .position(|e| is_bary(e) && (e.interp == mode || e.usage == 0))
+            {
+                Some(id) => id,
+                None => {
+                    let count = self.s.inputs.iter().filter(|e| is_bary(e)).count() as u32;
+                    if count >= 2 {
+                        return Val::Missing("barycentrics of a third interpolation mode");
+                    }
+                    self.s.inputs.push(SigElement {
+                        name: super::shader::BARY_SEMANTIC.into(),
+                        index: count,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: None,
+                        col: 0,
+                        cols: 3,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            let free_row = if let Some(r) = self.s.inputs[id].row {
+                r
+            } else {
+                let used_rows: HashSet<u32> = self
+                    .s
+                    .inputs
+                    .iter()
+                    .filter_map(|e| e.row)
+                    .collect();
+                let preferred = [super::shader::BARY_ROW_BASE, super::shader::BARY_ROW_BASE + 1];
+                let Some(row) = preferred
+                    .into_iter()
+                    .chain((0..32u32).rev())
+                    .find(|r| !used_rows.contains(r))
+                else {
+                    return Val::Missing("no free input register for emulated barycentrics");
+                };
+                row
+            };
+            let bary_idx = self.s.inputs[..id]
+                .iter()
+                .filter(|e| e.name == super::shader::BARY_SEMANTIC)
+                .count() as u32;
+            let e = &mut self.s.inputs[id];
+            e.name = super::shader::BARY_SEMANTIC.into();
+            e.index = bary_idx;
+            e.kind = 0;
+            e.comp = 9;
+            e.row = Some(free_row);
+            e.col = 0;
+            e.cols = 3;
+            e.interp = mode;
+            e.half = false;
+            return self.load_any_input(id, index + 1);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -6419,6 +6550,44 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
+        let flat = self.mesh_thread();
+        if !host_mesh_shaders() {
+            // Software mesh emulation: mark all primitive slots for this group
+            // as culled (`0xFFFF_FFFF` × 3) in `SLOT_MESH_PRIMS`.
+            let prims_h = self.s.root_uav_handle(super::shader::SLOT_MESH_PRIMS);
+            let group_id = self.mesh_group_id.expect("emulated mesh group id");
+            let base_p = self.s.m.bin(self.cur, Bin::Mul, group_id, p);
+            let sentinel = self.s.m.i32(u32::MAX);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let twelve = self.s.m.i32(12);
+            let mask3 = self.s.m.i8(0x7);
+            let align4 = self.s.m.i32(4);
+            let passes = mesh.max_primitives.div_ceil(threads.max(1));
+            for pass in 0..passes {
+                let index = if pass == 0 {
+                    flat
+                } else {
+                    let past = self.s.m.i32(pass * threads);
+                    self.s.m.bin(self.cur, Bin::Add, flat, past)
+                };
+                let guard = ((pass + 1) * threads > mesh.max_primitives)
+                    .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let global_p = self.s.m.bin(c, Bin::Add, base_p, index);
+                let byte_off = self.s.m.bin(c, Bin::Mul, global_p, twelve);
+                self.s.op(
+                    c,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[prims_h, byte_off, undef, sentinel, sentinel, sentinel, undef, mask3, align4],
+                );
+                self.end_guarded(at, &[]);
+            }
+            return Ok(());
+        }
         self.s
             .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
         let flat = self.mesh_thread();
@@ -12974,6 +13143,79 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if !host_barycentrics() {
+            // Software emulation for GPUs without hardware `attributeAtVertex`:
+            // - k == 0 is the provoking vertex, which the `nointerpolation`
+            //   element `id` already delivers via plain `loadInput`.
+            // - k == 1 or 2 reads a synthetic `nointerpolation` input
+            //   (`LARP_V1` / `LARP_V2`) populated by `mesh_emul_vs` or
+            //   `bary_pass_gs`, avoiding `flags::BARYCENTRICS` completely.
+            let target_id = if k == 0 {
+                id
+            } else {
+                let sem = if k == 1 {
+                    super::shader::BARY_V1_SEMANTIC
+                } else {
+                    super::shader::BARY_V2_SEMANTIC
+                };
+                let src = self.s.inputs[id].clone();
+                let src_row = src.row.unwrap_or(0);
+                let sem_index = src_row * 4 + u32::from(src.col);
+                if let Some(existing) = self
+                    .s
+                    .inputs
+                    .iter()
+                    .position(|e| e.name == sem && e.index == sem_index)
+                {
+                    existing
+                } else {
+                    let free = (0..super::shader::BARY_ROW_BASE)
+                        .rev()
+                        .chain((super::shader::BARY_ROW_BASE..32).rev())
+                        .find(|&r| !self.s.inputs.iter().any(|e| e.row == Some(r)));
+                    let row = free.unwrap_or(super::shader::BARY_ROW_BASE - 1);
+                    self.s.inputs.push(SigElement {
+                        name: sem.into(),
+                        index: sem_index,
+                        kind: 0,
+                        comp: src.comp,
+                        interp: 1,
+                        row: Some(row),
+                        col: 0,
+                        cols: src.cols,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            let e = &mut self.s.inputs[target_id];
+            e.usage |= 1 << col;
+            let int = e.comp != 9;
+            let (ty, suffix) = if int {
+                (self.s.t.i32, ".i32")
+            } else {
+                (self.s.t.f32, ".f32")
+            };
+            let entry = self.s.entry;
+            let id_v = self.s.m.i32(target_id as u32);
+            let zero = self.s.m.i32(0);
+            let col_v = self.s.m.i8(col);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let v = self.s.op(
+                entry,
+                &format!("loadInput{suffix}"),
+                Attr::ReadNone,
+                ty,
+                4,
+                &[id_v, zero, col_v, undef],
+            );
+            return if int {
+                self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
+            } else {
+                v
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -14643,6 +14885,63 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        if mesh && !host_mesh_shaders() {
+            if primitive {
+                self.end_guarded(at, &[]);
+                return Err("emulated mesh shader per-primitive export");
+            }
+            let max_v = self.s.mesh.expect("mesh").max_vertices;
+            let group_id = self.mesh_group_id.expect("emulated mesh group id");
+            let flat = self.mesh_thread();
+            let (offs, vertex_dwords) = self
+                .mesh_layout
+                .clone()
+                .unwrap_or_else(|| super::mesh_emul::vertex_layout(&self.s.outputs));
+            let verts_h = self.s.root_uav_handle(super::shader::SLOT_MESH_VERTS);
+            let c = self.cur;
+            let k_max_v = self.s.m.i32(max_v);
+            let base_v = self.s.m.bin(c, Bin::Mul, group_id, k_max_v);
+            let global_v = self.s.m.bin(c, Bin::Add, base_v, flat);
+            let k_stride = self.s.m.i32(vertex_dwords * 4);
+            let v_byte = self.s.m.bin(c, Bin::Mul, global_v, k_stride);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let mask1 = self.s.m.i8(1);
+            let align4 = self.s.m.i32(4);
+            let void = self.s.t.void;
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                self.s.outputs[id].usage |= 1 << col;
+                let field_bytes = (offs[id] + u32::from(col)) * 4;
+                let byte_off = if field_bytes == 0 {
+                    v_byte
+                } else {
+                    let k_fb = self.s.m.i32(field_bytes);
+                    self.s.m.bin(self.cur, Bin::Add, v_byte, k_fb)
+                };
+                self.s.op(
+                    self.cur,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[verts_h, byte_off, undef, x, undef, undef, undef, mask1, align4],
+                );
+            }
+            self.end_guarded(at, &[]);
+            return Ok(());
+        }
         let (name, opcode) = match (mesh, primitive) {
             (false, _) => ("storeOutput", 5),
             (true, false) => ("storeVertexOutput", 171),
@@ -14742,6 +15041,48 @@ impl<'a> Lower<'a> {
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
             *slot = i;
+        }
+        if !host_mesh_shaders() {
+            let m = self.s.mesh.expect("mesh");
+            let group_id = self.mesh_group_id.expect("emulated mesh group id");
+            let prims_h = self.s.root_uav_handle(super::shader::SLOT_MESH_PRIMS);
+            let k_max_v = self.s.m.i32(m.max_vertices);
+            let k_max_p = self.s.m.i32(m.max_primitives);
+            let k_12 = self.s.m.i32(12);
+            let base_v = self.s.m.bin(c, Bin::Mul, group_id, k_max_v);
+            let base_p = self.s.m.bin(c, Bin::Mul, group_id, k_max_p);
+            let global_p = self.s.m.bin(c, Bin::Add, base_p, flat);
+            let byte_off = self.s.m.bin(c, Bin::Mul, global_p, k_12);
+            let sentinel = self.s.m.i32(u32::MAX);
+            let undef = self.s.m.undef(self.s.t.i32);
+            let mut g_idx = [sentinel; 3];
+            for (k, &i) in indices.iter().enumerate() {
+                let gv = self.s.m.bin(c, Bin::Add, base_v, i);
+                g_idx[k] = self.s.m.select(c, culled, sentinel, gv);
+            }
+            let mask7 = self.s.m.i8(0x7);
+            let align4 = self.s.m.i32(4);
+            let void = self.s.t.void;
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[
+                    prims_h,
+                    byte_off,
+                    undef,
+                    g_idx[0],
+                    g_idx[1],
+                    g_idx[2],
+                    undef,
+                    mask7,
+                    align4,
+                ],
+            );
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let mut args = vec![flat];
         for i in indices {
@@ -15320,3 +15661,11 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::PerspectivePullModel => return None,
     })
 }
+
+/// The opt-in legacy paths are fixed for the lifetime of this process.
+pub fn host_mesh_shaders() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*LEGACY.get_or_init(|| std::env::var_os("LARP_OLD_GPU").is_some_and(|v| v == "1"))
+}
+
+pub fn host_barycentrics() -> bool { host_mesh_shaders() }

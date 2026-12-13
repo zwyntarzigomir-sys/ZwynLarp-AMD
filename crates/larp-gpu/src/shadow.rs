@@ -68,6 +68,8 @@ pub(crate) struct Shadow {
     copied: Mutex<Vec<u64>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
+    /// Last whole refresh scheduled by the descriptor heap pass.
+    heap_refresh_frame: Mutex<Option<u64>>,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
@@ -461,11 +463,38 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    ranges
+}
+
+/// Subtract pending writes from sorted, disjoint reads. A write spanning
+/// several reads stays at the cursor until its end has been reached.
+fn free_ranges(reads: &[(usize, usize)], mut busy: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    busy.sort_unstable();
+    let mut out = Vec::with_capacity(reads.len());
+    let mut i = 0;
+    for &(mut at, end) in reads {
+        while let Some(&(a, b)) = busy.get(i) {
+            if a >= end {
+                break;
+            }
+            if a > at {
+                out.push((at, a));
+            }
+            at = at.max(b);
+            if at >= end {
+                break;
+            }
+            i += 1;
+        }
+        if at < end {
+            out.push((at, end));
         }
     }
     out
@@ -644,13 +673,13 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    for (a, n) in changed_runs(now, was) {
+    visit_changed_runs(now, was, |a, n| {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
         }
-    }
+    });
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1139,7 +1168,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }
         let found = found.clone();
         jobs.push(Box::new(move || {
-            let mut mine: Found = Vec::with_capacity(group.len());
+            let mut mine = Found::new();
             for (data, before, start, from, to, which, place) in group {
                 let mut pieces = Vec::new();
                 let mut at = from;
@@ -1160,9 +1189,14 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
                     }
                     at += n;
                 }
-                mine.push((which, place, pieces));
+                if !pieces.is_empty() {
+                    mine.push((which, place, pieces));
+                }
             }
-            found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            // Unchanged ranges already have an empty slot in the result.
+            if !mine.is_empty() {
+                found.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+            }
         }));
     };
     let count = scans.len();
@@ -1194,9 +1228,28 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
-        out[which].extend(pieces);
+        let result = &mut out[which];
+        if result.is_empty() {
+            *result = pieces;
+        } else {
+            result.extend(pieces);
+        }
     }
     out
+}
+
+/// Removes `[from, to)` from sorted, disjoint snapshot ranges.
+fn subtract_snapshot_range(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    let first = ranges.partition_point(|&(_, end)| end <= from);
+    let last = first + ranges[first..].partition_point(|&(start, _)| start < to);
+    if first == last {
+        return;
+    }
+    let start = ranges[first].0;
+    let end = ranges[last - 1].1;
+    let left = (start < from).then_some((start, from));
+    let right = (to < end).then_some((to, end));
+    drop(ranges.splice(first..last, left.into_iter().chain(right)));
 }
 
 /// Since the last frame-rate line, of the shader-written ranges looked for
@@ -1293,9 +1346,8 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn visit_changed_runs_scalar(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1312,20 +1364,18 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        visit(first, i - first);
     }
-    runs
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn visit_changed_runs_avx2(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
     let n = now.len().min(was.len());
     let now_ptr = now.as_ptr();
     let was_ptr = was.as_ptr();
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Skip equal bytes 32 at a time using AVX2 unaligned loads.
@@ -1372,20 +1422,33 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        visit(first, i - first);
     }
-    runs
 }
 
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn visit_changed_runs(now: &[u8], was: &[u8], visit: impl FnMut(usize, usize)) {
     #[cfg(target_arch = "x86_64")]
     {
         if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime AVX2 feature check succeeded above.
-            return unsafe { changed_runs_avx2(now, was) };
+            unsafe { visit_changed_runs_avx2(now, was, visit) };
+            return;
         }
     }
-    changed_runs_scalar(now, was)
+    visit_changed_runs_scalar(now, was, visit);
+}
+
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    visit_changed_runs(now, was, |at, n| runs.push((at, n)));
+    runs
+}
+
+#[cfg(test)]
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    visit_changed_runs_scalar(now, was, |at, n| runs.push((at, n)));
+    runs
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -1837,6 +1900,23 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
+    /// Asks for the heap pass's refresh. Unwatched copies refresh their
+    /// entire buffer, so schedule each one at most once a frame. Keep the
+    /// lock through scheduling so another pass cannot observe it early.
+    pub(crate) fn refresh_heap_view(self: &Arc<Self>, list: &HostList, frame: u64, from: u64, to: u64) {
+        let _scheduled = if self.unwatched() {
+            let mut last = self.heap_refresh_frame.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|last| last >= frame) {
+                return;
+            }
+            *last = Some(frame);
+            Some(last)
+        } else {
+            None
+        };
+        self.refresh(list, from, to - from, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, to - from));
+    }
+
     /// Diagnostics (the bind path's repeat check, `crate::draw`): whether
     /// [`Shadow::refresh`] of `len` bytes at `address` in `list` would push
     /// nothing now: the list asked it since its refreshes were last emptied,
@@ -1938,6 +2018,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             watched: AtomicU8::new(0),
+            heap_refresh_frame: Mutex::default(),
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
@@ -2322,20 +2403,10 @@ impl Shadow {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
+            subtract_snapshot_range(&mut parts, a, e);
+            if parts.is_empty() {
+                break;
             }
-            parts = rest;
         }
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -2765,7 +2836,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
+        let busy: Vec<(usize, usize)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2773,48 +2844,36 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
-        // Diagnostics: the bytes left alone under shader writes
-        // (`crate::askwhy`).
+        let pending = !busy.is_empty();
+        let single = [(from, to)];
+        let gaps_storage;
+        let gaps = if pending {
+            gaps_storage = outside(from, to, busy);
+            gaps_storage.as_slice()
+        } else {
+            &single[..]
+        };
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if pending && crate::askwhy::on() {
+            let left: usize = gaps.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
-        // Diagnostics: the write-combined heap's bytes asked about, by
-        // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, gaps);
         }
-        // Final ranges there (`crate::finals`): taken once per generation,
-        // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(gaps) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
+        if pending {
             #[cfg(feature = "diagnostics")]
             {
                 GAPS[0].fetch_add(1, Ordering::Relaxed);
                 GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
             }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+            return gaps.iter().map(|&(a, e)| self.update_free(a, e)).sum();
         }
         self.update_free(from, to)
     }
@@ -3078,29 +3137,38 @@ impl Shadow {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let pieces;
+        let free = if busy.is_empty() {
+            &ranges
+        } else {
+            pieces = free_ranges(&ranges, busy);
+            &pieces
+        };
+        let mut free_bytes = 0;
         let mut copied = 0;
-        for &(lo, hi) in &free {
+        for &(lo, hi) in free {
+            free_bytes += hi - lo;
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
                 crate::regions::why(a, b, crate::regions::Why::Final);
                 self.copy(a, b)
             };
-            let plain = match crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once) {
+            let single = [(lo, hi)];
+            let refreshed = crate::finals::refresh(&self.held, lo, hi, crate::finals::Path::BySize, once);
+            let plain = match &refreshed {
                 Some((plain, bytes)) => {
-                    copied += bytes;
-                    plain
+                    copied += *bytes;
+                    plain.as_slice()
                 }
-                None => vec![(lo, hi)],
+                None => &single[..],
             };
-            for (a, b) in plain {
+            for &(a, b) in plain {
                 crate::regions::why(a, b, crate::regions::Why::BySize);
                 copied += self.copy(a, b);
             }
         }
         let asked: usize = ranges.iter().map(|r| r.1 - r.0).sum();
-        let free_bytes: usize = free.iter().map(|r| r.1 - r.0).sum();
         (ranges.len(), copied, asked - free_bytes)
     }
 
@@ -4753,6 +4821,50 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::new());
 
+// Include windows spanning multiple grid cells when looking backwards.
+// Only increased under LOOSE; an overestimate after eviction is harmless.
+static WIDEST_LOOSE: AtomicU64 = AtomicU64::new(WINDOW);
+pub(crate) static MIRRORED_OVERLAPS: AtomicU64 = AtomicU64::new(0);
+
+fn shared_reach(start: u64, end: u64, first: u64, last: u64, window_end: u64, unsized_read: bool) -> bool {
+    let limit = if unsized_read { window_end } else { last };
+    first < limit && first < end && start < limit
+}
+
+/// A live CPU-backed window may still have staged descriptors and pending
+/// refreshes. Don't give its requested bytes a second, GPU-only owner.
+/// Decide at registration: no live resource is converted or invalidated.
+pub(crate) fn take_if_unshared(start: usize, len: usize) -> bool {
+    let Some(end) = start.checked_add(len).filter(|_| len != 0) else { return false };
+    let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    let lower = (start as u64).saturating_sub(WIDEST_LOOSE.load(Ordering::Relaxed));
+    let overlap = map.range((lower, 0)..(end as u64, 0)).any(|(&(base, size), s)| {
+        let until = base.saturating_add(size);
+        !s.owned && until > start as u64 && shared_reach(
+            start as u64, end as u64,
+            s.asked[0].load(Ordering::Relaxed), s.asked[1].load(Ordering::Relaxed),
+            until, s.unsized_asks.load(Ordering::Relaxed) != 0,
+        )
+    });
+    if overlap {
+        MIRRORED_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // Same lock order as loose(): LOOSE, then the regions map.
+    crate::regions::take(start, len)
+}
+
+#[test]
+fn shared_window_reach_excludes_padding_and_handles_unsized_reads() {
+    // Ranges from the conflicting frame, rebased to the window.
+    assert!(shared_reach(0xd5000, 0x104f40, 0x90000, 0xe5000, WINDOW, false));
+    assert!(shared_reach(0x65000, 0x6da08, 0x11800, 0x66800, WINDOW, false));
+    assert!(!shared_reach(0xe5000, 0xe6000, 0x90000, 0xe5000, WINDOW, false));
+    assert!(!shared_reach(0, 0x90000, 0x90000, 0xe5000, WINDOW, false));
+    assert!(shared_reach(0xe5000, 0xe6000, 0x90000, 0x90001, WINDOW, true));
+    assert!(!shared_reach(WINDOW, WINDOW + 1, 0, 1, WINDOW, true));
+}
+
 /// The title memory an ask through a window reads, as (address, bytes):
 /// its own range `[address, end)`, or, for an ask without a length (a root
 /// view, which reads on to its copy's end), from its address to the
@@ -4868,6 +4980,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    WIDEST_LOOSE.fetch_max(len, Ordering::Relaxed);
     let shadow = Arc::new(shadow);
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -4909,6 +5022,21 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sweep_matches_per_range_subtraction() {
+        let reads = joined(vec![(12, 16), (1, 3), (2, 4), (6, 9), (9, 10)]);
+        assert_eq!(reads, [(1, 4), (6, 10), (12, 16)]);
+        for a in 0..18 {
+            for b in a + 1..19 {
+                for c in 0..18 {
+                    let busy = vec![(c, c + 3), (a, b), (a, b)];
+                    let expected: Vec<_> = reads.iter().flat_map(|&(l, h)| outside(l, h, busy.clone())).collect();
+                    assert_eq!(free_ranges(&reads, busy), expected);
+                }
+            }
+        }
+    }
+
     use super::*;
 
     /// The memory line's count of windows: each copy once, and apart those

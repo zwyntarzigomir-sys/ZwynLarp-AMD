@@ -782,6 +782,51 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// Coalesces equivalent or covered global barriers in this group.
+    fn dedup_globals(&mut self) {
+        let kept = &mut self.kept;
+        if kept.len() <= 1 {
+            return;
+        }
+        if kept.contains(&FULL) {
+            kept.clear();
+            kept.push(FULL);
+            return;
+        }
+        if kept.len() <= 16 {
+            let mut unique = 0;
+            for i in 0..kept.len() {
+                if !kept[..unique].contains(&kept[i]) {
+                    kept[unique] = kept[i];
+                    unique += 1;
+                }
+            }
+            kept.truncate(unique);
+        } else {
+            kept.sort_unstable_by_key(|g| (g.sync, g.access));
+            kept.dedup();
+        }
+        if kept.len() <= 32 {
+            let covers = |a: Global, b: Global| {
+                (0..2).all(|i| {
+                    let (sa, sb) = (a.sync[i], b.sync[i]);
+                    let (aa, ab) = (a.access[i], b.access[i]);
+                    (sa == SYNC_ALL || (sa & sb) == sb)
+                        && (aa == ACCESS_COMMON
+                            || (ab != ACCESS_COMMON && ab != ACCESS_NO_ACCESS && (aa & ab) == ab))
+                })
+            };
+            let mut i = 0;
+            while i < kept.len() {
+                if kept.iter().enumerate().any(|(j, &a)| j != i && covers(a, kept[i])) {
+                    kept.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -799,10 +844,11 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let raw = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
-                self.copies.push(copy.clone());
+                self.copies.push(copy);
                 self.copies.len() - 1
             }
         };
@@ -823,7 +869,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource: raw,
             sub: r.sub,
             flags: r.flags,
         });
@@ -1030,6 +1076,8 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Barriers);
+    let _trace_phase = larp_tracy::zone!("record barriers: record");
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1063,6 +1111,8 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Barriers);
+    let _trace_phase = larp_tracy::zone!("record barriers: title_groups");
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
@@ -1070,6 +1120,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        read.dedup_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1118,6 +1169,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
 /// title entry is ([`title_groups`]). A title texture is driven by
 /// enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Barriers);
+    let _trace_phase = larp_tracy::zone!("record barriers: title_transition");
     let record = TextureRecord {
         sync: [SYNC_ALL, SYNC_ALL],
         access: [ACCESS_COMMON, ACCESS_COMMON],
@@ -1146,6 +1199,8 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Barriers);
+    let _trace_phase = larp_tracy::zone!("record barriers: sync_on");
     record(&list.cast()?, &[FULL], &[]);
     Ok(())
 }

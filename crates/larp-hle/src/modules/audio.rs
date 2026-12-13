@@ -993,6 +993,8 @@ fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
 /// Decodes the next frame of the current input into `voice.pcm`; false
 /// when there is nothing left to decode.
 fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Audio);
+    let _trace_phase = larp_tracy::zone!("audio: decode");
     let valid = context.field(0, 20, 2);
     if voice.ended {
         // The title can refill either input while the context stays enabled.
@@ -1385,6 +1387,8 @@ extern "system" fn submit(
     data: *const c_void,
     notification: u32,
 ) -> HRESULT {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Audio);
+    let _trace_phase = larp_tracy::zone!("audio: submit");
     static SEEN: Mutex<u64> = Mutex::new(0);
     if command < 64 && *lock(&SEEN) & 1 << command == 0 {
         *lock(&SEEN) |= 1 << command;

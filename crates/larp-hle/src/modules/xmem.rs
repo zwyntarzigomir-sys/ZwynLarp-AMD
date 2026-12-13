@@ -141,6 +141,8 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemVirtualAlloc");
     let (asked_kind, asked_protect) = (kind, protect);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -399,6 +401,8 @@ fn hooks() -> [usize; 2] {
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
 pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemAlloc");
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -411,6 +415,8 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
 
 /// See [`XMemAlloc`].
 pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemFree");
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
@@ -423,6 +429,8 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemAllocDefault");
     if attributes & ALLOC_32BIT != 0 {
         return XMemVirtualAlloc(
             std::ptr::null_mut(),
@@ -457,6 +465,8 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemFreeDefault");
     if address.is_null() {
         return;
     }
@@ -771,6 +781,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     count: *mut usize,
     pages: *mut usize,
 ) -> BOOL {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemAllocatePhysicalPages");
     if count.is_null() || pages.is_null() {
         return 0;
     }
@@ -844,6 +856,8 @@ const FRAMES: usize = PAGE >> 12;
 
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemFreePhysicalPages");
     if pages.is_null() {
         return 0;
     }
@@ -862,6 +876,8 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemMapPhysicalPages");
     let base = address as usize;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
@@ -1030,6 +1046,8 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     n: usize,
     pages: *const usize,
 ) -> BOOL {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemMapPhysicalPagesScatter");
     if addresses.is_null() {
         return 0;
     }
@@ -1550,6 +1568,8 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
 /// Hands title memory (standard, in 2 MiB pages) to the system. The other
 /// transfers involve tools memory, which a retail console has none of.
 pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Xmem);
+    let _trace_phase = larp_tracy::zone!("xmem: XMemTransferMemory");
     const TITLE_TO_SYSTEM: u32 = 0;
     tracing::debug!(kind, size, "XMemTransferMemory: called");
     if size == 0 {

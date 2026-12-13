@@ -879,6 +879,7 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Input);
     let hub = hub(this);
     stats::call(stats::Call::Current, hub.index(device));
     let state = hub.state();

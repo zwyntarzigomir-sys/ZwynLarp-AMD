@@ -537,30 +537,31 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
 }
 
 /// Right before the present call: the frame's id handed to the swap chain.
-pub(crate) fn before_present() {
+pub(crate) fn before_present() -> bool {
     let running = held();
-    // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
-    let Some(r) = running.as_ref() else { return };
-    let Some(api) = api() else { return };
+    let Some(r) = running.as_ref() else { return false };
+    let Some(api) = api() else { return false };
     // SAFETY: live contexts.
     unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
         (api.set_present_id)(r.fg, r.id);
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
     }
+    r.enabled
 }
 
 /// Right after the present call: what the present showed.
-pub(crate) fn after_present() {
+pub(crate) fn after_present() -> Option<u32> {
     let mut running = held();
-    let Some(r) = running.as_mut() else { return };
-    let Some(api) = api() else { return };
+    let r = running.as_mut()?;
+    let api = api()?;
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let result = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
-    }
+        (api.last_status)(r.fg, &mut status)
+    };
+    let shown = (result >= 0).then_some(status.frames_presented);
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
     // The next frame starts here on the presenting thread: XeLL's wait for it.
@@ -573,7 +574,7 @@ pub(crate) fn after_present() {
             tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         }
         set_enabled(api, r, false);
-        return;
+        return shown;
     }
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
@@ -581,4 +582,5 @@ pub(crate) fn after_present() {
         }
         SHOWN_EACH.store(status.frames_presented, Relaxed);
     }
+    shown
 }

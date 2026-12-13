@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$RuntimeDir,
     [Parameter(Mandatory)][string]$OutputDir
 )
@@ -40,7 +40,13 @@ foreach ($file in $runtimeFiles) {
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'bin\larp.exe')
 Copy-Item -LiteralPath $shaders -Destination (Join-Path $stage 'bin\shader-replace') -Recurse
 foreach ($file in 'LICENSE','README.md','CHANGELOG.md','VERSION') { Copy-Item -LiteralPath (Join-Path $root $file) -Destination $stage }
+foreach ($file in 'docs\older-gpus.md','tools\Measure-LarpWait.ps1') {
+    $dest = Join-Path $stage $file
+    New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root $file) -Destination $dest
+}
 $commit = git -C $root rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or !$commit) { throw 'Cannot determine the source revision' }
 @("ZwynLarp-AMD $version", "Source revision: $commit", 'Windows x64 release build') | Set-Content -LiteralPath (Join-Path $stage 'BUILD.txt') -Encoding ascii
 Compress-Archive -LiteralPath $stage -DestinationPath $zip -CompressionLevel Optimal
 $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()

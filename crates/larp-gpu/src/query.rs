@@ -29,6 +29,30 @@ const HEAP_IIDS: [Iid; 4] = [
     PAGEABLE_IIDS[2],
 ];
 
+static BINARY_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static BINARY_FALLBACK: AtomicU64 = AtomicU64::new(0);
+static BINARY_HIDDEN: AtomicU64 = AtomicU64::new(0);
+
+fn counted_occlusion(kind: u32) -> bool {
+    static BINARY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    kind == OCCLUSION
+        || (kind == BINARY_OCCLUSION
+            && *BINARY_ON.get_or_init(|| std::env::var("LARP_BINARY_OCCLUSION").as_deref() == Ok("1")))
+}
+
+pub(crate) fn binary_fallback(count: u32) {
+    BINARY_FALLBACK.fetch_add(u64::from(count), Ordering::Relaxed);
+}
+
+pub(crate) fn report_binary() {
+    let resolved = BINARY_RESOLVED.swap(0, Ordering::Relaxed);
+    let fallback = BINARY_FALLBACK.swap(0, Ordering::Relaxed);
+    let hidden = BINARY_HIDDEN.swap(0, Ordering::Relaxed);
+    if resolved != 0 || fallback != 0 {
+        tracing::info!(resolved, hidden, fallback, "binary occlusion answers since last frame report");
+    }
+}
+
 /// D3D12 query types.
 pub(crate) const OCCLUSION: u32 = 0;
 pub(crate) const BINARY_OCCLUSION: u32 = 1;
@@ -138,14 +162,14 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-/// The title's `ResolveQueryData(heap, OCCLUSION, first, n)` with the
+/// The title's `ResolveQueryData(heap, kind, first, n)` with the
 /// queries answered: the heap's answers (to be held by the resolving list)
 /// and the address of each answer of `first..first + n` that is in the heap
 /// (the rest are not resolved, counted). `None`: not one the layer answers.
 pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc<Answers>, Vec<usize>)> {
     count(C_RESOLVES + type_place(kind), 1);
     count(C_RESOLVED + type_place(kind), u64::from(n));
-    if kind != OCCLUSION {
+    if !counted_occlusion(kind) {
         return None;
     }
     let heap = heap(this).filter(|h| h.desc.kind == HEAP_OCCLUSION)?;
@@ -159,9 +183,16 @@ pub(crate) fn resolved(this: This, kind: u32, first: u32, n: u32) -> Option<(Arc
 /// The answer at `at` (one of [`Answers`]), as the resolving list's landing
 /// stores it into the title's buffer (`crate::queue::Written::Answer`);
 /// counted by value (diagnostics).
-pub(crate) fn landed(at: usize) -> u64 {
+pub(crate) fn landed(at: usize, binary: bool) -> u64 {
     // SAFETY: an answer of a heap the resolving list holds.
     let value = unsafe { &*(at as *const AtomicU64) }.load(Ordering::Relaxed);
+    if binary {
+        BINARY_RESOLVED.fetch_add(1, Ordering::Relaxed);
+        if value == 0 {
+            BINARY_HIDDEN.fetch_add(1, Ordering::Relaxed);
+        }
+        return u64::from(value != 0);
+    }
     #[cfg(feature = "diagnostics")]
     {
         // SAFETY: the answer's pending word follows it.
@@ -236,6 +267,7 @@ unsafe impl Send for Chunk {}
 
 /// A title query open on a host list.
 pub(crate) struct Open {
+    binary: bool,
     answers: Arc<Answers>,
     index: u32,
     /// The title's draws while it was open, and those that reached the
@@ -346,7 +378,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
     }
     let why = if q.lost {
         Some(C_NO_SLOT)
-    } else if q.draws > 0 && q.recorded == 0 {
+    } else if q.recorded < q.draws && (q.binary || q.recorded == 0) {
         Some(C_NONE_DRAWN)
     } else {
         None
@@ -410,7 +442,7 @@ fn chunk() -> Option<Chunk> {
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if !counted_occlusion(kind) {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -434,6 +466,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
         DEEPEST.fetch_max(q.open.len() as u64 + 1, Ordering::Relaxed);
     }
     q.open.push(Open {
+        binary: kind == BINARY_OCCLUSION,
         answers: heap.answers.clone(),
         index,
         draws: 0,
@@ -451,7 +484,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_ENDS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if !counted_occlusion(kind) {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };

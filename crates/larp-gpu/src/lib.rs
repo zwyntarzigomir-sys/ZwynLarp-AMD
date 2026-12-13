@@ -82,6 +82,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod mesh_emul;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
@@ -98,6 +99,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub use larp_shader::emit::{configure_ray_queries, host_mesh_shaders};
+pub use rt::ray_tracing_status;
 mod sampler;
 pub mod shader_cache;
 #[cfg(test)]

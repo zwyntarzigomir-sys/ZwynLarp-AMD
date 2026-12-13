@@ -1,4 +1,4 @@
-# Starts the game with the program in this folder, in its window, and waits for it to end. Started by
+﻿# Starts the game with the program in this folder, in its window, and waits for it to end. Started by
 # series-x.cmd (the game sees an Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on
 # -Intro, which keeps the game's intro video.
 #
@@ -22,7 +22,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off' }
+$opt = @{ old_gpu = 'off'; rt_mode = 'auto'; frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -32,6 +32,8 @@ if (Test-Path $ini) {
         $opt[$k] = $v
     }
 }
+if ($opt['old_gpu'] -notin 'on','off') { throw 'old_gpu must be on or off' }
+if ($opt['rt_mode'] -notin 'auto','on','off') { throw 'rt_mode must be auto, on or off' }
 if ($opt['frame_rate'] -notin 'default', '30', '40', '60') {
     throw "${ini}: frame_rate is default, 30, 40 or 60, not $($opt['frame_rate'])"
 }
@@ -149,6 +151,9 @@ Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
 $env:LARP_CACHE_DIR = Join-Path $here 'cache'
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 if ($opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
+$env:LARP_OLD_GPU = if ($opt['old_gpu'] -eq 'on') { '1' } else { '0' }
+$env:LARP_RT_OPTIONS = [IO.Path]::GetFullPath($ini)
+$env:LARP_RT = if ($env:LARP_OLD_GPU -eq '1') { 'off' } else { $opt['rt_mode'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
 $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
 if ($opt['wave_lanes'] -ne 'default') { $env:LARP_HOST_MAX_WAVE = $opt['wave_lanes'] }

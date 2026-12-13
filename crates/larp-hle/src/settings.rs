@@ -211,6 +211,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
+        Target::RayTracing => return None,
         Target::UpscalerScale => text
             .trim()
             .parse::<f64>()
@@ -314,6 +315,7 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        Target::RayTracing => { larp_gpu::configure_ray_queries(value.map(|v| v != 0.0)); }
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
@@ -396,6 +398,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         // The menu's line for Anti-Lag 2 comes with its status text.
+        Target::RayTracing => larp_gpu::ray_tracing_status(),
         Target::AntiLag2 => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -429,6 +432,52 @@ fn ours_status(target: Target) -> String {
             String::new()
         }
     }
+}
+
+fn rt_options_path() -> Option<PathBuf> {
+    std::env::var_os("LARP_RT_OPTIONS").map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p.file_name().is_some_and(|n| n == "options.ini"))
+}
+
+/// Re-read on each write so unrelated launcher options stay intact.
+fn save_launcher_rt(path: &Path, value: &str) -> std::io::Result<()> {
+    let old = std::fs::read_to_string(path)?;
+    save(path, &update_rt_option(&old, value))
+}
+
+fn update_rt_option(old: &str, value: &str) -> String {
+    let value = if value == "default" { "auto" } else { value };
+    let mut found = false;
+    let mut out = String::new();
+    if old.starts_with('\u{feff}') { out.push('\u{feff}'); }
+    for line in old.trim_start_matches('\u{feff}').split_inclusive('\n') {
+        if let Some((key, rest)) = line.split_once('=') && key.trim().eq_ignore_ascii_case("rt_mode") {
+            found = true;
+            let before = rest.split([';', '#', '\r', '\n']).next().unwrap_or_default();
+            out.push_str(key);
+            out.push_str("= ");
+            out.push_str(value);
+            if rest[before.len()..].starts_with([';', '#']) { out.push(' '); }
+            out.push_str(&rest[before.len()..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !found {
+        let nl = if old.contains("\r\n") { "\r\n" } else { "\n" };
+        if !out.is_empty() && !out.ends_with('\n') { out.push_str(nl); }
+        out.push_str(&format!("rt_mode = {value}{nl}"));
+    }
+    out
+}
+
+#[test]
+fn launcher_rt_preserves_other_options() {
+    let text = "\u{feff}old_gpu = off\r\nrt_mode = auto ; keep\r\nxess_fg = off\r\n";
+    let off = update_rt_option(text, "off");
+    assert_eq!(off, text.replace("auto", "off"));
+    assert_eq!(update_rt_option(&off, "default"), text);
+    assert_eq!(update_rt_option("a = b", "on"), "a = b\nrt_mode = on\n");
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -527,6 +576,15 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
+        if o.def.target == Target::RayTracing {
+            if !larp_gpu::host_mesh_shaders() {
+                o.wanted = parse(o.def, "off").flatten();
+            } else if rt_options_path().is_some() {
+                // The launcher reads the same preference as F10. Its auto
+                // value corresponds to the standard menu default.
+                o.wanted = std::env::var("LARP_RT").ok().and_then(|v| parse(o.def, &v)).flatten();
+            }
+        }
         o.running = o.wanted;
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
@@ -730,6 +788,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::RayTracing
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
@@ -778,6 +837,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::RayTracing
             | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening

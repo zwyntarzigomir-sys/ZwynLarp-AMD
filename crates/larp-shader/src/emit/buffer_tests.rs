@@ -308,6 +308,7 @@ mod gpu {
         .expect("lower");
         check(&l);
         let shader = HostShader {
+            mesh_emul: None,
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,

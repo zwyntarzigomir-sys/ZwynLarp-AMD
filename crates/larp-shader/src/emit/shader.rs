@@ -1,3 +1,6 @@
+// Mesh fallback adapted and modified for ZwynLarp from VIctory-GTX1080Ti
+// https://github.com/Mikulovefirefly/VIctory-GTX1080Ti/tree/41dfb986d07f08f1e8daf89259f2183059d24fa4
+// GPL-3.0, see LICENSE and docs/older-gpus.md. Changes 2026-12-13.
 //! A DXIL vertex, pixel, compute or mesh shader under construction: the module,
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
@@ -32,6 +35,31 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name. The dword's
 /// top bits say more of a typed buffer view ([`VIEW_INTEGER`],
 /// [`VIEW_SIGNED`]): a reader of the stride takes [`VIEW_STRIDE_BITS`].
+/// Root UAV/SRV `u<SLOT_MESH_VERTS>` / `t<SLOT_MESH_VERTS>` in [`ROOT_CBV_SPACE`]
+/// for software mesh-shader emulation on GPUs without hardware mesh shaders
+/// (e.g. NVIDIA Pascal / GTX 1080 Ti): raw byte buffer holding emitted vertex
+/// attributes.
+pub const SLOT_MESH_VERTS: u8 = 251;
+/// Root UAV/SRV `u<SLOT_MESH_PRIMS>` / `t<SLOT_MESH_PRIMS>` in [`ROOT_CBV_SPACE`]
+/// for software mesh-shader emulation: raw byte buffer holding 3 u32 vertex
+/// indices per primitive (`0xFFFF_FFFF` for culled primitives).
+pub const SLOT_MESH_PRIMS: u8 = 250;
+/// `RootType::Other` code of a user-data dword for software mesh-shader
+/// emulation: maximum meshlet group count that fits in the scratch buffers
+/// (0: unbounded). Groups at or past this limit exit immediately.
+pub const USER_MESH_MAX_GROUPS: u32 = 0x107;
+/// Synthetic semantic name replacing `SV_Barycentrics` on GPUs without
+/// hardware barycentrics support (`BarycentricsSupported == FALSE`).
+pub const BARY_SEMANTIC: &str = "LARP_BARY";
+/// Synthetic `nointerpolation` semantic names carrying triangle vertex 1 and
+/// vertex 2 attribute values to replace `dx.op.attributeAtVertex` on GPUs
+/// without hardware barycentrics support. `SemanticIndex` encodes
+/// `source_row * 4 + source_col`.
+pub const BARY_V1_SEMANTIC: &str = "LARP_V1";
+pub const BARY_V2_SEMANTIC: &str = "LARP_V2";
+/// Preferred starting register row for [`BARY_SEMANTIC`] (rows 30..=31 are
+/// unused across all retail title signatures, whose highest register is 21).
+pub const BARY_ROW_BASE: u32 = 30;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
@@ -298,6 +326,8 @@ pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    /// Mark every dynamic heap index for this program's driver workaround.
+    heap_nonuniform: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -397,6 +427,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            heap_nonuniform: super::lower::heap_nonuniform_here(),
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -706,8 +737,7 @@ impl Shader {
         // RX 7800 XT while the pipelines were made.
         // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
         // hold different indices without the mark) have every non-constant index marked.
-        let nonuniform = nonuniform
-            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
+        let nonuniform = nonuniform || (self.heap_nonuniform && !matches!(index, V::Const(_)));
         let index = if super::lower::heap_first_lane()
             && self.pixel
             && !nonuniform
@@ -815,6 +845,11 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        if self.pixel && !super::lower::host_barycentrics() {
+            // Strip any unused console SV_Barycentrics inputs so a GPU without
+            // hardware barycentrics never sees kind 28 in ISG1.
+            self.inputs.retain(|e| e.kind != 28);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a

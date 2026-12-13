@@ -562,6 +562,15 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Warm pipelines only need two atomic reads. The first request still
+    // records the drawn/dispatched key, even if the preload already finished.
+    if p.asked.load(Ordering::Relaxed) != u64::MAX
+        && let Some(made) = p.made.get()
+    {
+        return made.as_ref();
+    }
+    // The warm path is just loads. Time only first use, preparation and waits.
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Pso);
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -718,6 +727,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Pso);
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1022,6 +1032,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Pso);
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -1508,6 +1519,7 @@ fn wait(p: &Pending, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Pso);
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {

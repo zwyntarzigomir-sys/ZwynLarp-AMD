@@ -199,7 +199,7 @@ enum Left {
     Ring,
     /// A readback ring.
     Readback,
-    /// Its range is the GPU's in part already.
+    /// Its range already has a GPU owner or an overlapping CPU window.
     Overlap,
 }
 
@@ -250,7 +250,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
         Some(Left::Ring)
     } else if (c.mem_flags >> 3) & 2 != 0 {
         Some(Left::Readback)
-    } else if !crate::regions::take(start, len) {
+    } else if !crate::shadow::take_if_unshared(start, len) {
         Some(Left::Overlap)
     } else {
         None

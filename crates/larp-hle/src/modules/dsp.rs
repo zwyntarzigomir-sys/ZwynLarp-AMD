@@ -431,6 +431,8 @@ pub extern "system" fn XDspSubmitCommand(
     command: *const Command,
     ticket: *mut u32,
 ) -> HRESULT {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Audio);
+    let _trace_phase = larp_tracy::zone!("audio: XDspSubmitCommand");
     if stream.is_null() || command.is_null() {
         return E_INVALIDARG;
     }

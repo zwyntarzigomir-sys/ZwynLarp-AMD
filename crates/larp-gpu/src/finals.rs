@@ -108,7 +108,7 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
 
 /// Whether the byte at `at` lies in a final range of `class`.
 pub(crate) fn in_class(class: Class, at: usize) -> bool {
-    touches(at, at + 1) && overlapping(&finals(), at, at + 1).iter().any(|f| f.class == class)
+    touches(at, at + 1) && finals().range(..=at).next_back().is_some_and(|(_, f)| at < f.end && f.class == class)
 }
 
 /// The final ranges sharing a byte with `[from, to)`, in address order
@@ -309,16 +309,7 @@ impl Held {
             return;
         }
         let parts = &mut entry.1;
-        parts.push((a, b));
-        parts.sort_unstable();
-        let mut joined: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
-        for &(x, y) in parts.iter() {
-            match joined.last_mut() {
-                Some(last) if x <= last.1 => last.1 = last.1.max(y),
-                _ => joined.push((x, y)),
-            }
-        }
-        *parts = joined;
+        insert_part(parts, a, b);
     }
 
     /// Diagnostics: how many bytes of `[a, b)` of `f` the copy holds at
@@ -333,6 +324,29 @@ impl Held {
             _ => 0,
         }
     }
+}
+
+/// Parts are sorted and disjoint. Only the intersecting or touching
+/// interval needs changing, including when uploads arrive out of order.
+fn insert_part(parts: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    let first = parts.partition_point(|&(_, end)| end < a);
+    let stop = first + parts[first..].partition_point(|&(start, _)| start <= b);
+    if first == stop {
+        parts.insert(first, (a, b));
+    } else {
+        parts[first] = (a.min(parts[first].0), b.max(parts[stop - 1].1));
+        parts.drain(first + 1..stop);
+    }
+}
+
+#[test]
+fn uploads_join_in_any_order() {
+    let mut parts = Vec::new();
+    for (a, b) in [(8, 10), (2, 4), (12, 16), (3, 4), (6, 8), (1, 2), (4, 12)] {
+        insert_part(&mut parts, a, b);
+    }
+    assert_eq!(parts, [(1, 16)]);
+    assert_eq!(missing(&parts, 0, 17), [(0, 1), (16, 17)]);
 }
 
 /// `[a, b)` without `parts` (in order, apart).
@@ -402,10 +416,21 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
-        });
+        // Both sequences are ordered. Visit only keys in the requested
+        // interval, advancing through the current generations once.
+        let mut current = finals.iter().peekable();
+        let mut stale = Vec::new();
+        for (&start, (generation, _)) in h.range(from..to) {
+            while current.peek().is_some_and(|f| f.start < start) {
+                current.next();
+            }
+            if !current.peek().is_some_and(|f| f.start == start && f.generation == *generation) {
+                stale.push(start);
+            }
+        }
+        for key in stale {
+            h.remove(&key);
+        }
         let mut at = from;
         for f in &finals {
             let (a, b) = (f.start.max(from), f.end.min(to));

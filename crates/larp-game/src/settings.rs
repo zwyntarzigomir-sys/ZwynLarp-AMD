@@ -46,6 +46,8 @@ pub enum Target {
     /// The window as a borderless one over its monitor (`larp_gpu::host::ask_borderless`):
     /// 0 off, 1 on.
     Borderless,
+    /// Allow host DXR ray queries at shader translation time.
+    RayTracing,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -92,6 +94,7 @@ impl Target {
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
             Target::AntiLag2 => Some("off"),
+            Target::RayTracing => Some("auto"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -114,6 +117,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RayTracing
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -378,6 +382,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: Some("LARP_BORDERLESS"),
+    },
+    Setting {
+        key: "rt_mode",
+        page: Page::Picture,
+        label: "Ray tracing (DXR)",
+        about: "On requests hardware ray tracing when supported. Old GPUs forces it off. Restart to apply.",
+        target: Target::RayTracing,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Start("DXR changes compiled shaders"),
+        env: None,
     },
     Setting {
         key: "frame_generation",

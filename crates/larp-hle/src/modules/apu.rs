@@ -339,6 +339,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     if id.options & SIGNAL != 0 && !connection.event.is_null() {
         // SAFETY: our event.
+        larp_gpu::framewaits::note_signal(connection.event as usize, larp_gpu::framewaits::SignalSource::Audio);
         unsafe { SetEvent(connection.event) };
     }
     S_OK
@@ -598,6 +599,8 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+    let _frame_phase = larp_core::framephases::enter(larp_core::framephases::Phase::Audio);
+    let _trace_phase = larp_tracy::zone!("audio: process");
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);

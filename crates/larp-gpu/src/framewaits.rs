@@ -30,9 +30,221 @@
 //! of a processor by thread.
 
 use std::cell::Cell;
+
+#[path = "waitprofile.rs"]
+pub mod profile;
+
+static PRESENTER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[inline]
+pub(crate) fn mark_present_thread() {
+    // SAFETY: no arguments or preconditions.
+    let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    if PRESENTER_ID.load(Relaxed) != id {
+        PRESENTER_ID.store(id, Relaxed);
+    }
+}
+
+#[inline]
+pub fn on_present_thread() -> bool {
+    // SAFETY: only queries this thread, without touching last error.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() == PRESENTER_ID.load(Relaxed) }
+}
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+// A handle can be reused, or signalled by another source. This is a hint
+// about a recent registration, never a reason to skip or change a wait.
+static FENCE_EVENTS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+
+fn event_slot(handle: usize) -> &'static AtomicUsize {
+    &FENCE_EVENTS[(handle >> 2) % FENCE_EVENTS.len()]
+}
+
+pub(crate) fn note_fence_event(handle: usize) {
+    if handle != 0 {
+        event_slot(handle).store(handle, Relaxed);
+    }
+}
+
+// One presenting thread. Pack the generation, source and handle (or
+// signalling thread) into one word. No locks or clocks on signal paths.
+// A signal attempt is observed before entering Windows: it can race with
+// another signaller or fail. Never use it to decide whether to wait.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub enum SignalSource {
+    Event = 1,
+    Semaphore = 2,
+    Fence = 3,
+    Audio = 4,
+}
+
+static ACTIVE_WAIT: AtomicU64 = AtomicU64::new(0);
+static NEXT_WAIT: AtomicU64 = AtomicU64::new(1);
+
+pub struct WaitWatch(u64);
+
+pub fn watch_wait(handle: usize) -> WaitWatch {
+    if handle == 0 || handle > u32::MAX as usize {
+        return WaitWatch(0);
+    }
+    let generation = NEXT_WAIT.fetch_add(1, Relaxed) << 35;
+    let token = generation | handle as u64;
+    profile::begin();
+    ACTIVE_WAIT.store(token, Relaxed);
+    WaitWatch(token)
+}
+
+#[inline]
+pub fn note_signal(handle: usize, source: SignalSource) {
+    profile::inner_signal(handle, source);
+    let token = ACTIVE_WAIT.load(Relaxed);
+    if token == 0 || token as u32 as usize != handle || (token >> 32) & 7 != 0 {
+        return;
+    }
+    // SAFETY: no arguments or preconditions.
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let tagged = (token & (!0u64 << 35)) | ((source as u64) << 32) | u64::from(thread);
+    if ACTIVE_WAIT.compare_exchange(token, tagged, Relaxed, Relaxed).is_ok() {
+        profile::signal(token);
+    }
+}
+
+impl WaitWatch {
+    fn finish(self, result: u32) -> (usize, u32) {
+        if self.0 == 0 {
+            return (0, 0);
+        }
+        let token = ACTIVE_WAIT.swap(0, Relaxed);
+        if result != 0 || token >> 35 != self.0 >> 35 {
+            return (0, 0);
+        }
+        let source = ((token >> 32) & 7) as usize;
+        if source == 0 || source > 4 { (0, 0) } else { (source, token as u32) }
+    }
+}
+
+#[test]
+fn signal_hints_match_only_the_current_wait() {
+    let _guard = profile::TEST_LOCK.lock().unwrap();
+    let watch = watch_wait(0x129c);
+    note_signal(0x1238, SignalSource::Fence);
+    note_signal(0x129c, SignalSource::Semaphore);
+    note_signal(0x129c, SignalSource::Event);
+    let (source, tid) = watch.finish(0);
+    assert_eq!(source, 2);
+    assert_ne!(tid, 0);
+    let watch = watch_wait(0x129c);
+    note_signal(0x129c, SignalSource::Event);
+    assert_eq!(watch.finish(258), (0, 0));
+    assert_eq!(watch_wait(0x129c).finish(0), (0, 0));
+}
+
+#[derive(Default, Clone, Copy)]
+struct WaitSample {
+    sources: [u64; 5],
+    hint_us: u64,
+    longest_hint_us: u64,
+    hint_tid: u32,
+    hint_source: usize,
+    handle: usize,
+    calls: u64,
+    timeouts: u64,
+    fence_hints: u64,
+    total_us: u64,
+    max_us: u64,
+    limit_ms: u32,
+}
+
+impl WaitSample {
+    fn add(&mut self, limit: u32, result: u32, elapsed: Duration, hint: bool) {
+        let us = elapsed.as_micros() as u64;
+        self.calls += 1;
+        self.timeouts += u64::from(result == 258);
+        self.fence_hints += u64::from(hint);
+        self.total_us += us;
+        if us >= self.max_us {
+            self.max_us = us;
+            self.limit_ms = limit;
+        }
+    }
+}
+
+thread_local! {
+    // Last entry collects overflow. No allocation or lock on the wait path.
+    static SINGLE: std::cell::RefCell<[WaitSample; 33]> = const {
+        std::cell::RefCell::new([WaitSample { sources: [0; 5], hint_us: 0, longest_hint_us: 0, hint_tid: 0, hint_source: 0,
+            handle: 0, calls: 0, timeouts: 0, fence_hints: 0,
+            total_us: 0, max_us: 0, limit_ms: 0 }; 33])
+    };
+}
+
+pub fn record_single_wait(handle: usize, limit: u32, result: u32, elapsed: Duration, watch: WaitWatch) {
+    let token = watch.0;
+    let (source, tid) = watch.finish(result);
+    if token != 0 {
+        profile::receive(token, handle, result, elapsed, source, tid);
+    }
+    let hint = handle != 0 && result == 0 &&
+        event_slot(handle).compare_exchange(handle, 0, Relaxed, Relaxed).is_ok();
+    SINGLE.with_borrow_mut(|rows| {
+        let index = rows[..32].iter().position(|r| r.calls == 0 || r.handle == handle).unwrap_or(32);
+        let row = &mut rows[index];
+        if index < 32 {
+            row.handle = handle;
+        }
+        row.add(limit, result, elapsed, hint);
+        row.sources[source] += 1;
+        if source != 0 {
+            let us = elapsed.as_micros() as u64;
+            row.hint_us += us;
+            if us >= row.longest_hint_us {
+                row.longest_hint_us = us;
+                row.hint_tid = tid;
+                row.hint_source = source;
+            }
+        }
+    });
+}
+
+pub(crate) fn report_single_waits() {
+    let mut rows = SINGLE.replace([WaitSample::default(); 33]);
+    let total_us: u64 = rows.iter().map(|r| r.total_us).sum();
+    if total_us != 0 {
+        let hints: u64 = rows.iter().map(|r| r.hint_us).sum();
+        tracing::info!("wait signals total_ms={:.2} hinted_ms={:.2} unattributed_ms={:.2}",
+            total_us as f64 / 1000., hints as f64 / 1000., (total_us - hints) as f64 / 1000.);
+    }
+    let overflow = rows[32].calls;
+    rows[..32].sort_unstable_by_key(|r| std::cmp::Reverse(r.total_us));
+    for r in rows[..3].iter().filter(|r| r.calls != 0) {
+        tracing::info!(
+            "wait_one handle={:#x} calls={} total_ms={:.2} peak_ms={:.2} peak_limit_ms={} timeouts={} fence_hints={} event={} semaphore={} fence={} audio={} unknown={} longest_hint={} hint_tid={} hint_peak_ms={:.2}",
+            r.handle, r.calls, r.total_us as f64 / 1000., r.max_us as f64 / 1000., r.limit_ms, r.timeouts, r.fence_hints,
+            r.sources[1], r.sources[2], r.sources[3], r.sources[4], r.sources[0],
+            ["unknown", "event", "semaphore", "fence", "audio"][r.hint_source],
+            r.hint_tid, r.longest_hint_us as f64 / 1000.
+        );
+    }
+    if overflow > 0 {
+        tracing::info!("wait_one overflow calls={overflow} total_ms={:.2}", rows[32].total_us as f64 / 1000.);
+    }
+}
+
+#[test]
+fn wait_hint_consumed_once_and_timeout_keeps_peak() {
+    let h = 0x1238;
+    note_fence_event(h);
+    record_single_wait(h, 20, 258, Duration::from_millis(20), WaitWatch(0));
+    record_single_wait(h, u32::MAX, 0, Duration::from_millis(3), WaitWatch(0));
+    record_single_wait(h, 4, 0, Duration::from_millis(1), WaitWatch(0));
+    let r = SINGLE.replace([WaitSample::default(); 33])[0];
+    assert_eq!((r.calls, r.timeouts, r.fence_hints), (3, 1, 1));
+    assert_eq!((r.total_us, r.max_us, r.limit_ms), (24000, 20000, 20));
+}
+
 
 /// A call of the title's into the layer that its frame's threads make.
 #[derive(Clone, Copy)]
@@ -93,10 +305,17 @@ fn now() -> u64 {
 }
 
 /// `what` happens now.
+#[inline]
 pub(crate) fn happened(what: Then) {
     if !crate::cardzones::times() {
         return;
     }
+    happened_profiled(what)
+}
+
+#[cold]
+#[inline(never)]
+fn happened_profiled(what: Then) {
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
     AFTER_PRESENT[what as usize][(ms as usize).min(SLICES - 1)].fetch_add(1, Relaxed);
 }
@@ -121,8 +340,18 @@ pub(crate) struct Timed(Option<(Call, Instant)>);
 
 /// The title made the call `what` on this thread: timed until what this
 /// returns is dropped.
+#[inline]
 pub(crate) fn call(what: Call) -> Timed {
-    if !crate::cardzones::times() || INSIDE.replace(true) {
+    if !crate::cardzones::times() {
+        return Timed(None);
+    }
+    call_profiled(what)
+}
+
+#[cold]
+#[inline(never)]
+fn call_profiled(what: Call) -> Timed {
+    if INSIDE.replace(true) {
         return Timed(None);
     }
     match what {
@@ -146,11 +375,19 @@ impl Drop for Timed {
 }
 
 /// A wait for a frame event slept `us` microseconds.
+#[inline]
 pub(crate) fn slept(us: u64) {
-    if us > 0 && crate::cardzones::times() {
-        SLEPT[0].fetch_add(1, Relaxed);
-        SLEPT[1].fetch_add(us, Relaxed);
+    if us == 0 || !crate::cardzones::times() {
+        return;
     }
+    slept_profiled(us)
+}
+
+#[cold]
+#[inline(never)]
+fn slept_profiled(us: u64) {
+    SLEPT[0].fetch_add(1, Relaxed);
+    SLEPT[1].fetch_add(us, Relaxed);
 }
 
 /// The title's signals of fences that have not reached their value, and
@@ -170,10 +407,17 @@ static FENCES: Mutex<Fences> = Mutex::new(Fences { pending: Vec::new(), sums: Ve
 const PENDING_MOST: usize = 4096;
 
 /// The title called a queue's `Signal` of `fence` to `value`.
+#[inline]
 pub(crate) fn signalled(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    signalled_profiled(fence, value)
+}
+
+#[cold]
+#[inline(never)]
+fn signalled_profiled(fence: usize, value: u64) {
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     if fences.pending.len() >= PENDING_MOST {
         fences.pending.clear();
@@ -183,10 +427,17 @@ pub(crate) fn signalled(fence: usize, value: u64) {
 
 /// `fence` has taken `value`: the title's signals of it up to there have
 /// what they asked for.
+#[inline]
 pub(crate) fn reached(fence: usize, value: u64) {
     if !crate::cardzones::times() {
         return;
     }
+    reached_profiled(fence, value)
+}
+
+#[cold]
+#[inline(never)]
+fn reached_profiled(fence: usize, value: u64) {
     let mut fences = FENCES.lock().unwrap_or_else(|e| e.into_inner());
     let Fences { pending, sums } = &mut *fences;
     pending.retain(|&(f, v, since)| {
@@ -247,10 +498,18 @@ thread_local! {
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
 /// its image; 0: from below it), and `sleep` makes the call.
+#[inline]
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
+    let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::TitleSleep);
     if !crate::cardzones::times() {
         return sleep();
     }
+    title_sleep_profiled(at, ms, sleep)
+}
+
+#[cold]
+#[inline(never)]
+fn title_sleep_profiled(at: usize, ms: u32, sleep: impl FnOnce()) {
     let key = at + 1;
     let sums = place(key);
     let began = Instant::now();

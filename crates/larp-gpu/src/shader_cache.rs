@@ -77,6 +77,8 @@ pub(crate) fn counts() -> (u64, u64) {
 /// programs marked non-uniform, every `LARP_` switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes.
 fn host_values(hash: &mut blake3::Hasher) {
+    if !larp_shader::emit::host_mesh_shaders() { hash.update(b"mesh-cs-vs-v1"); }
+    if !larp_shader::emit::host_ray_queries() { hash.update(b"host-dxr-disabled"); }
     hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // So are the view heap's null slot (it differs by host GPU) and the
@@ -389,6 +391,10 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    // Native cache records have no geometry layout for the emulation VS.
+    if !larp_shader::emit::host_mesh_shaders() && larp_shader::emit::is_mesh_program(container) {
+        return translate(container);
+    }
     match CACHE.get() {
         Some(cache) => cached(
             cache,
@@ -689,6 +695,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
     r.0.is_empty().then_some(HostShader {
+        mesh_emul: None,
         stage,
         dxil,
         user_data,

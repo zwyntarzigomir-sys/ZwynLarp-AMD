@@ -943,6 +943,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "offline: requires a D3D12 GPU and LARP_LIST_BENCH_DIR"]
+    fn legacy_mesh_pipeline_sample() {
+        assert!(!larp_shader::emit::host_mesh_shaders());
+        assert!(!larp_shader::emit::host_ray_queries());
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_LIST_BENCH_DIR").unwrap());
+        let recipes = parse(&std::fs::read(dir.join(FILE)).unwrap()).0;
+        let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
+        let mut stored = ListedShaders::new(&bytes);
+        let mut seen = std::collections::HashSet::new();
+        let mut made = 0;
+        crate::shader_replace::open().expect("set LARP_SHADER_REPLACE to the replacement directory");
+        let _host = crate::host::host().expect("D3D12 device");
+        let mut tried = 0;
+        let mut failures = Vec::new();
+        for r in &recipes {
+            let Some((_, id)) = r.shaders.iter().find(|(stage, _)| *stage == "mesh") else { continue };
+            if seen.contains(id) { continue; }
+            let Some(graphics) = r.graphics() else { continue };
+            let Some(stages) = r.shaders.iter().map(|(stage, short)| stored.resolve(stage, short)).collect::<Option<Vec<_>>>() else { continue };
+            seen.insert(id.clone());
+            tried += 1;
+            let result = super::super::host::HostPipeline::new(&stages, Some(&graphics), false);
+            if let Some(p) = result && let Some(m) = p.legacy {
+                assert!(p.mesh && m.cs.compute && m.max_groups > 0);
+                assert!(m.verts.is_some() && m.prims.is_some());
+                made += 1;
+            } else {
+                let translated: Vec<_> = stages.iter().map(|s| (s.stage, s.translated().is_some())).collect();
+                failures.push(format!("{id} {translated:?}"));
+            }
+            if tried == 32 { break; }
+        }
+        println!("legacy mesh PSOs {made}/{tried}, failures {failures:?}");
+        assert!(tried > 0);
+        assert_eq!(tried, made);
+    }
+
+    #[test]
     #[ignore = "offline timing: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn compare_listed_shader_resolution() {
         use std::time::Instant;

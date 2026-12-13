@@ -1,3 +1,27 @@
+# ZwynLarp-AMD v4.6.5
+
+## Graphics and compatibility
+
+- **Ray tracing (DXR)** is available in the launcher under Performance and in F10 under Picture. Auto and On request hardware ray queries when supported. Off disables host DXR. Restart after changing this setting.
+- **Old GPUs** is an experimental option for hardware without native mesh shaders. It uses compute and vertex shaders. Enabling it forces DXR off and preserves the saved preference for native mode.
+- The renderer keeps separate shader cache keys for the different modes. The first launch after switching may take longer.
+
+## Performance, controls and diagnostics
+
+- Reduced repeated work in descriptor lookups, shadow-buffer comparisons and barrier handling. Updated storage and submission paths.
+- Improved handling of custom keyboard axis bindings and separated camera movement from virtual stick input.
+- Added frame phase timings, queue and wait diagnostics, plus `tools/Measure-LarpWait.ps1` for analyzing a single log.
+
+## Requirements and test coverage
+
+Old GPUs requires Shader Model 6.6 and D3D12 enhanced barriers. This path uses approximately 152 MiB of extra geometry buffers by default. Some geometry, lighting and reflections may be missing. It is off by default.
+
+The experimental path created 32 of 32 sampled mesh pipelines on the development GPU. The test covered pipeline creation only. GTX 1070 Ti gameplay, visual correctness and FPS remain unverified.
+
+See the [compatibility notes](https://github.com/zwyntarzigomir-sys/ZwynLarp-AMD/blob/v4.6.5/docs/older-gpus.md) for limitations and credits. Mesh emulation is adapted from [VIctory-GTX1080Ti](https://github.com/Mikulovefirefly/VIctory-GTX1080Ti/tree/41dfb986d07f08f1e8daf89259f2183059d24fa4).
+
+---
+
 # ZwynLarp-AMD v4.6.4.1 (Hotfix)
 
 ## Fixed

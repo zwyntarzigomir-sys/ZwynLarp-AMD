@@ -381,7 +381,11 @@ pub fn XTaskQueueDispatch(handle: *const Queue, port: u32, timeout_ms: u32) -> b
     if port.mode != Mode::Manual {
         return false;
     }
-    match port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire)) {
+    let task = {
+        let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Tasks);
+        port.take(timeout_ms, || queue.terminated.load(Ordering::Acquire))
+    };
+    match task {
         Some(task) => {
             task.run(false);
             true
@@ -684,6 +688,7 @@ pub fn XAsyncGetStatus(block: *mut AsyncBlock, wait: bool) -> HRESULT {
         return E_INVALIDARG;
     }
     if wait && let Some(call) = call(block) {
+        let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Tasks);
         let done = lock(&call.done);
         drop(call.finished.wait_while(done, |d| !*d));
     }

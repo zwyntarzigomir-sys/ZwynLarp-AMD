@@ -183,7 +183,12 @@ struct Interface {
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let file = files().get(&(hash.to_owned(), stage))?;
+    if (!larp_shader::emit::host_ray_queries() && !file.views.is_empty())
+        || (!larp_shader::emit::host_mesh_shaders() && stage == "mesh") {
+        return None;
+    }
+    Some(file)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -721,6 +726,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
     let mut host = HostShader {
+        mesh_emul: None,
         stage: native.stage,
         dxil: Vec::new(),
         user_data: Vec::new(),

@@ -253,6 +253,10 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGES.len();
     } else if act & CONFIRM != 0 {
+        if s.opts[o].def.target == Target::RayTracing && !larp_gpu::host_mesh_shaders() {
+            s.menu.note = Some("DXR is disabled by Old GPUs in the launcher".to_owned());
+            return;
+        }
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
@@ -282,13 +286,27 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let launcher = (def.target == Target::RayTracing).then(super::rt_options_path).flatten();
+    let path = launcher.as_ref().unwrap_or(&s.path);
+    let result = if launcher.is_some() {
+        super::save_launcher_rt(path, text)
+    } else {
+        s.file.set(def.key, text, def.page);
+        save(path, &s.file.text())
     };
+    let saved = match result {
+        Ok(()) => format!("written to {}", path.display()),
+        Err(e) if def.target == Target::RayTracing => {
+            if launcher.is_none() {
+                s.file.set(def.key, opt.wanted.map_or("default", |i| def.choices[i].text), def.page);
+            }
+            s.menu.note = Some(format!("Could not save DXR setting ({e})"));
+            return;
+        }
+        Err(e) => format!("not written to {} ({e})", path.display()),
+    };
+    opt.wanted = to;
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
@@ -547,4 +565,35 @@ fn show(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+/// Run in an isolated process with a temporary launcher options file.
+#[test]
+#[ignore = "requires a fresh LARP_RT_OPTIONS under rt-menu-test"]
+fn f10_dxr_roundtrip() {
+    let path = super::rt_options_path().unwrap();
+    assert_eq!(path.parent().unwrap().file_name().unwrap(), "rt-menu-test");
+    let initial = "old_gpu = off\r\nrt_mode = auto\r\n";
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+    let def = larp_game::settings::SETTINGS.iter().find(|s| s.target == Target::RayTracing).unwrap();
+    let opt = super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+    let mut s = State {
+        path: path.with_file_name("unused.ini"), file: file::File::parse(""),
+        opts: vec![opt], menu: Menu::default(), manager: None, live: true, applied: false,
+    };
+    act_on(&mut s, CONFIRM);
+    if !larp_gpu::host_mesh_shaders() {
+        assert!(s.menu.edit.is_none() && s.menu.note.is_some());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), initial);
+        return;
+    }
+    for mode in ["on", "off", "auto"] {
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial.replace("auto", mode));
+        assert_eq!(s.opts[0].running, None);
+        assert!(matches!(s.opts[0].when(true), When::Start(_)));
+        act_on(&mut s, CONFIRM);
+    }
+    assert!(!s.path.exists());
 }

@@ -150,6 +150,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
+    let _phase = crate::framewaits::on_present_thread()
+        .then(|| larp_core::framephases::enter(larp_core::framephases::Phase::CommandList));
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
@@ -1902,10 +1904,8 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// clock then; occlusion counts of a heap the layer does not answer say a
 /// million samples passed and binary occlusion (1) visible, so nothing is
 /// culled by a query.
-/// shortcut: timestamps, binary occlusion and pipeline statistics are not
-/// run on the host GPU; their results are plausible values, not measured
-/// ones (time spans come out as the submission's length). The title
-/// resolves none of them.
+/// LARP_BINARY_OCCLUSION=1 also resolves binary queries from host counts.
+/// Timestamps and pipeline statistics use estimated or placeholder data.
 extern "system" fn resolve_queries(
     this: This,
     heap: This,
@@ -1930,13 +1930,16 @@ extern "system" fn resolve_queries(
         for (i, &from) in at.iter().enumerate() {
             // SAFETY: inside the buffer, checked above.
             let to = unsafe { data.add((offset + i as u64 * 8) as usize) };
-            defer_write(this, to as u64, Written::Answer(from), 8);
+            defer_write(this, to as u64, Written::Answer(from, kind == BINARY), 8);
         }
         return;
     }
     let (what, bytes) = match kind {
         OCCLUSION => (Written::Value(1 << 20), 8),
-        BINARY => (Written::Value(1), 8),
+        BINARY => {
+            crate::query::binary_fallback(count);
+            (Written::Value(1), 8)
+        }
         TIMESTAMP => (Written::GpuTimestamp, 8),
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
@@ -2350,13 +2353,17 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        IndirectDrop::Layout.record();
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, _)| (p as u64).checked_add(offset));
+    let counter = crate::resource::buffer_bytes(count).and_then(|(p, _)| (p as u64).checked_add(count_offset));
+    let mut result = Err(IndirectDrop::State);
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2364,12 +2371,19 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            result = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
-                s.queried(list, ran);
+                s.queried(list, result.is_ok());
             }
         });
     } else {
+        result = Err(if args.len() != 1 {
+            IndirectDrop::Layout
+        } else if address.is_none() {
+            IndirectDrop::Arguments
+        } else {
+            IndirectDrop::Counter
+        });
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2377,10 +2391,8 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
-        return;
-    }
-    INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let Err(reason) = result else { return };
+    reason.record();
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {
@@ -2388,6 +2400,7 @@ extern "system" fn execute_indirect(
         tracing::warn!(
             stride,
             ?args,
+            ?reason,
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
@@ -2396,11 +2409,34 @@ extern "system" fn execute_indirect(
     }
 }
 
-/// Indirect executions dropped since the last call.
-pub(crate) fn take_indirect() -> u64 {
-    INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+#[derive(Clone, Copy, Debug)]
+#[repr(usize)]
+pub(crate) enum IndirectDrop {
+    Layout, State, Skipped, Builder, Pipeline, Mismatch, Arguments, Counter, Signature, Clamp, Prepare,
 }
-static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const REASONS: usize = IndirectDrop::Prepare as usize + 1;
+static INDIRECT: [std::sync::atomic::AtomicU64; REASONS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; REASONS];
+
+impl IndirectDrop {
+    fn record(self) {
+        INDIRECT[self as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Count failures even when the per-frame average would round to zero.
+pub(crate) fn take_indirect() -> u64 {
+    let counts = INDIRECT.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+    let total = counts.iter().sum::<u64>();
+    if total != 0 {
+        let [layout, state, skipped, builder, pipeline, mismatch, arguments, counter, signature, clamp, prepare] = counts;
+        tracing::info!(total, layout, state, skipped, builder, pipeline, mismatch, arguments,
+            counter, signature, clamp, prepare, "indirect drops since last counter sample");
+    }
+    total
+}
+
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }

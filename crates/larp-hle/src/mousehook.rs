@@ -60,6 +60,9 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
+static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
+static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 
 /// `camFollowAutoCenter::Update` call site (`0x1407c5ee1 -> 0x140b69900`).
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
@@ -217,10 +220,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mnk::native_mouse_enabled() || is_radial_wheel_active() {
+    if !mnk::native_mouse_enabled() {
         return;
     }
-    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize);
+    let (dx, dy) = mnk::take_mouse_delta_for_block(block as usize, cached_radial_wheel_active());
     if dx == 0 && dy == 0 {
         return;
     }
@@ -331,7 +334,23 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+pub(crate) fn refresh_radial_wheel_cache() -> bool {
+    let active = is_radial_wheel_active();
+    RADIAL_WHEEL_CACHED.store(active, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(mnk::monotonic_us(), Ordering::Release);
+    active
+}
+
+fn cached_radial_wheel_active() -> bool {
+    let last = RADIAL_WHEEL_CACHED_US.load(Ordering::Acquire);
+    if last != 0 && mnk::monotonic_us().saturating_sub(last) <= RADIAL_HINT_MAX_AGE_US {
+        RADIAL_WHEEL_CACHED.load(Ordering::Relaxed)
+    } else {
+        is_radial_wheel_active()
+    }
+}
+
+fn is_radial_wheel_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;

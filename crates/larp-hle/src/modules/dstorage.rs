@@ -392,7 +392,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, Request, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -401,16 +401,16 @@ struct Lane {
     closed: bool,
 }
 
-// SAFETY: requests point into title memory and our own objects, which stay
-// valid until the title has seen them complete; status arrays count their
-// references atomically.
+// SAFETY: the title keeps its buffers valid through completion. Queued
+// requests and status entries hold references on their file and array
+// objects, whose references are counted atomically.
 unsafe impl Send for Lane {}
 
 /// A read a worker runs.
 struct Job {
     lane: u64,
     seq: u64,
-    request: Request,
+    request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
@@ -503,7 +503,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request.raw, job.into.as_ref());
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -513,7 +513,7 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        stats::finished(&job.request.raw, *result.as_ref().unwrap_or(&Served::Failed));
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
@@ -535,16 +535,17 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
+        let staging = staging_bytes(&lane.reads.front()?.1.raw);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             stats::refused();
             return None;
         }
         let (seq, request, queued, into) = lane.reads.pop_front()?;
-        lane.running.insert(seq, request.address_destination());
+        let raw = &request.raw;
+        lane.running.insert(seq, raw.address_destination());
         self.staged += staging;
-        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        let size = u64::from(raw.destination_size.max(raw.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
         self.lane_now[class] = lane.clock;
@@ -675,9 +676,9 @@ fn close_lane(id: u64) {
     };
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
-        if let Command::Read(r, _) = command { destinations.remove(r.address_destination()); }
+        if let Command::Read(r, _) = command { destinations.remove(r.raw.address_destination()); }
     }
-    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.address_destination()); }
+    for (_, r, _, _) in lane.reads.drain(..) { destinations.remove(r.raw.address_destination()); }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
@@ -752,10 +753,39 @@ enum Command {
     /// in a mip handle's transient buffer holds the buffer's memory until
     /// the request has run (`larp_gpu::mips::landed`) or is dropped
     /// unrun (a queue closed).
-    Read(Request, Option<Destination>),
+    Read(QueuedRequest, Option<Destination>),
     Status(Status),
 }
 
+
+/// Holds a file reference through submission, execution or cancellation.
+struct QueuedRequest {
+    raw: Request,
+    file: Option<std::ptr::NonNull<Instance<File>>>,
+}
+
+impl QueuedRequest {
+    fn new(request: Request) -> Self {
+        // Other option bits select sources this implementation cannot open.
+        let file = if request.options & !(ZLIB | BCPACK) == 0 {
+            std::ptr::NonNull::new(request.source.cast::<Instance<File>>().cast_mut())
+        } else {
+            None
+        };
+        if let Some(file) = file {
+            add_ref_instance(file.as_ptr());
+        }
+        Self { raw: request, file }
+    }
+}
+
+impl Drop for QueuedRequest {
+    fn drop(&mut self) {
+        if let Some(file) = self.file {
+            release(file.as_ptr());
+        }
+    }
+}
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
@@ -786,7 +816,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let into = request
         .address_destination()
         .map(|(at, len)| larp_gpu::mips::destination(at, len));
-    queue(this, Command::Read(request, into));
+    queue(this, Command::Read(QueuedRequest::new(request), into));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -835,6 +865,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// otherwise wait for room forever (never with the title's batches, which
 /// fit).
 fn queue(this: QueueRef, command: Command) {
+    let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Storage);
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -865,11 +896,12 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = queues.get_mut(&id) else {
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(r, _) = &command { destinations.add(r.raw.address_destination()); }
     lane.unsubmitted.push(command);
 }
 
 extern "system" fn submit(this: QueueRef) {
+    let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Storage);
     let _zone = larp_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -910,6 +942,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+    let _phase = larp_core::framephases::enter(larp_core::framephases::Phase::Storage);
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1013,8 +1046,7 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
         return None;
     }
-    // SAFETY: a file object we created; the title keeps it open until the
-    // request completes.
+    // SAFETY: the queued request owns a reference on the file object.
     unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .id
@@ -1185,7 +1217,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     let _permit = file_read_limit().map(FileReadLimit::acquire);
-    // SAFETY: a file object we created; the title keeps it open.
+    // SAFETY: the queued request owns a reference on the file object.
     let file = &unsafe { &*request.source.cast::<Instance<File>>() }
         .state
         .file;
@@ -1292,6 +1324,31 @@ mod queue_tests {
             assert!(!spares[..i].contains(f), "spare slot {} repeats", 12 + i);
         }
     }
+
+    #[test]
+    fn a_queued_read_keeps_its_file_open() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let file = Instance::create(Object::new("dstorage test file", &FILE_VTABLE), File { file, id: None })
+            .cast::<Instance<File>>();
+        let request = QueuedRequest::new(Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 2,
+            source: file.cast(),
+            offset: 0,
+            source_size: 2,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        });
+        assert_eq!(release(file), 1);
+
+        let mut bytes = [0; 2];
+        read_into(&request.raw, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"MZ");
+    }
+
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };

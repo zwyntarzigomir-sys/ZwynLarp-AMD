@@ -336,6 +336,7 @@ const QUADS: i32 = 32;
 
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
+    pub(crate) mesh_limit: u32,
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
@@ -511,7 +512,16 @@ impl Stage {
     }
 }
 
+pub(crate) struct LegacyMesh {
+    pub(crate) cs: Box<HostPipeline>,
+    pub(crate) max_groups: u32,
+    pub(crate) max_primitives: u32,
+    pub(crate) verts: Option<u32>,
+    pub(crate) prims: Option<u32>,
+}
+
 pub(crate) struct HostPipeline {
+    pub(crate) legacy: Option<LegacyMesh>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -604,7 +614,7 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && larp_shader::emit::host_mesh_shaders() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool) -> Option<&Translated> {
@@ -622,10 +632,15 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        use larp_shader::emit::{SLOT_MESH_VERTS, SLOT_MESH_PRIMS};
+        let mut legacy = None;
+        let mut legacy_vs = None;
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
+            let visibility = if t.mesh_emul.is_some() { D3D12_SHADER_VISIBILITY_ALL } else { visibility };
             let mut stage = Stage {
+                mesh_limit: 0,
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
@@ -683,6 +698,7 @@ impl HostPipeline {
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                            || (t.mesh_emul.is_some() && matches!(slot, SLOT_MESH_VERTS | SLOT_MESH_PRIMS))
                             || crate::rt::is_positions_slot(slot))
                     } else {
                         kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
@@ -746,6 +762,55 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if let Some(m) = &t.mesh_emul {
+                // CS consumes the original mesh bindings. The generated VS only reads the two scratch SRVs.
+                let max_groups = crate::mesh_emul::max_groups(m.max_vertices, m.max_primitives, m.vertex_dwords);
+                stage.mesh_limit = max_groups;
+                let ps = stages.get(1).and_then(|&(s, _, q)| translation(s, q));
+                legacy_vs = Some(larp_shader::emit::mesh_emul_vs(m, ps.map(|p| &p.host.dxil[..]), max_groups.checked_mul(m.max_vertices)?)
+                    .map_err(|e| tracing::warn!(error = %e, ?shaders, "legacy mesh VS refused")).ok()?);
+                let (root, blob) = root_signature(&host.device, &params, &samplers, true)
+                    .map_err(|e| tracing::warn!(error = %e, ?shaders, "legacy mesh CS root refused")).ok()?;
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    // SAFETY: borrowed for the synchronous creation call below.
+                    pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: t.dxil.as_ptr().cast(), BytecodeLength: t.dxil.len() },
+                    ..Default::default()
+                };
+                let name = super::blobs::name("legacy mesh cs", &blob, &[&t.dxil[..]], "");
+                // SAFETY: root, shader and cache all outlive the call.
+                let pso = super::blobs::pipeline(&name, "compute", |cached| unsafe {
+                    host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                }).map_err(|e| tracing::warn!(error = %e, ?shaders, "legacy mesh CS refused")).ok()?;
+                let param = |s| stage.root_uavs.iter().find(|&&(slot, _)| slot == s).map(|&(_, p)| p);
+                let verts = param(SLOT_MESH_VERTS);
+                let prims = param(SLOT_MESH_PRIMS);
+                stage.root_uavs.retain(|&(s, _)| !matches!(s, SLOT_MESH_VERTS | SLOT_MESH_PRIMS));
+                legacy = Some(LegacyMesh {
+                    cs: Box::new(HostPipeline {
+                        compute: true, mesh: false, legacy: None, pso, root, stages: vec![stage],
+                        name, slots: 0, inputs: Vec::new(), rects: false, state: String::new(),
+                        samples: 1, sample_mask: u32::MAX, quad_stage: false, card_name: std::sync::OnceLock::new(),
+                    }),
+                    max_groups, max_primitives: m.max_primitives, verts, prims,
+                });
+                params.clear();
+                samplers.clear();
+                ranges.clear();
+                for slot in [SLOT_MESH_VERTS, SLOT_MESH_PRIMS] {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: u32::from(slot), RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                    });
+                }
+                continue;
+            }
             bound.push(stage);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
@@ -756,6 +821,9 @@ impl HostPipeline {
             }
         };
         let code = |i: usize| {
+            if i == 0 && let Some(vs) = legacy_vs.as_ref() {
+                return D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() };
+            }
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |t| D3D12_SHADER_BYTECODE {
@@ -795,6 +863,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                legacy: None,
                 compute: true,
                 mesh: false,
                 pso,
@@ -833,7 +902,7 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
+        if mesh.is_some() && legacy.is_none() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
                 "mesh triangles",
@@ -857,6 +926,7 @@ impl HostPipeline {
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
+                legacy: None,
                 compute: false,
                 mesh: true,
                 pso,
@@ -879,7 +949,15 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if !larp_shader::emit::host_mesh_shaders() && mesh.is_none() &&
+            matches!(g.topology.0, 3 | QUADS) && let Some(&(s, _, q)) = stages.get(1) {
+            let ps = &translation(s, q)?.host.dxil;
+            if larp_shader::emit::ps_needs_bary_gs(ps) {
+                rect_gs = Some(larp_shader::emit::bary_pass_gs(&stages[0].0.translated()?.host.dxil, ps)
+                    .map_err(|e| tracing::warn!(error = %e, ?shaders, "barycentric GS refused")).ok()?);
+            }
+        }
+        if g.topology.0 == RECTANGLES && legacy.is_none() {
             let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
             let vs = &stages[0].0.translated()?.host.dxil;
             match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -920,6 +998,11 @@ impl HostPipeline {
             ..Default::default()
         };
         // A pipeline with the geometry stage has a name of its own on
+        if legacy.is_some() {
+            desc.InputLayout = Default::default();
+            desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            desc.IBStripCutValue = Default::default();
+        }
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::blobs::name(
@@ -957,7 +1040,7 @@ impl HostPipeline {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
             return None;
         }
-        if made.is_err() && rect_gs.is_some() {
+        if made.is_err() && rect_gs.is_some() && g.topology.0 == RECTANGLES {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
             host.log_messages();
@@ -987,14 +1070,15 @@ impl HostPipeline {
         );
         Some(HostPipeline {
             compute: false,
-            mesh: false,
+            mesh: legacy.is_some(),
             pso,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
-            slots: g.slots(),
-            inputs: g.elements(),
-            rects: rect_gs.is_some(),
+            slots: if legacy.is_some() { 0 } else { g.slots() },
+            inputs: if legacy.is_some() { Vec::new() } else { g.elements() },
+            legacy,
+            rects: rect_gs.is_some() && g.topology.0 == RECTANGLES,
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),

@@ -144,6 +144,7 @@ pub fn set_stick_mode(on: bool) {
     STICK_MODE.store(on, Ordering::Relaxed);
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    clear_camera_motion();
 }
 
 /// Whether F5 minigame right-stick mouse mode is currently active.
@@ -576,57 +577,63 @@ fn bound_only_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
     }
 }
 
-/// The keys' pad: the table, and the file's buttons, a key the file binds
-/// driving only that. Driving: W and S are the triggers, Shift and Ctrl
-/// pitch (the table's stick clicks on them are off).
-fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    let b = &*BINDINGS;
-    let driving = seat == VehicleSeat::Driver;
-    if *BINDINGS_ONLY {
-        return bound_only_pad(keys, b, driving);
-    }
-    let on_key = |vk: u8| -> f32 {
-        if keys.iter().any(|k| pad_key(k) == vk) {
-            1.0
-        } else {
-            0.0
-        }
+/// A keyboard key in an axis binding. The native mouse path consumes mouse
+/// buttons and wheel events separately, with the current menu and seat rules.
+fn axis_keys(keys: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    keys.iter().copied().filter(|vk| !matches!(vk, 1 | 2 | 4 | 5 | 6 | 0x0E | 0x0F))
+}
+
+/// The merged stand-in pad. Explicit keyboard axis bindings replace their
+/// defaults, and a key bound anywhere no longer drives another fallback.
+fn merged_pad(keys: &[KeyState], b: &Bindings, driving: bool) -> PadState {
+    let held = |vk| keys.iter().any(|key| binding_held(vk, key));
+    let fallback_held = |vk| keys.iter().any(|key| pad_key(key) == vk);
+    let rebound = |vk| {
+        b.buttons.iter().any(|&(bound, _)| same_key(bound, vk))
+            || b.axes.iter().any(|axis| axis_keys(axis).any(|bound| same_key(bound, vk)))
     };
-    let rebound = |vk: u8| b.buttons.iter().any(|&(key, _)| same_key(key, vk));
-    let on = |vk: u8| if rebound(vk) { 0.0 } else { on_key(vk) };
+    let axis = |i: usize, fallback: u8| -> f32 {
+        let mut bound = axis_keys(&b.axes[i]).peekable();
+        let active = if bound.peek().is_some() {
+            bound.any(held)
+        } else {
+            fallback_held(fallback) && !rebound(fallback)
+        };
+        u8::from(active) as f32
+    };
     let buttons = FALLBACK_BUTTONS
         .iter()
         .filter(|&&(vk, _)| {
-            !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk) && on_key(vk) != 0.0
+            fallback_held(vk) && !(driving && matches!(vk, 0xA0..=0xA3)) && !rebound(vk)
         })
         .fold(0, |all, (_, bit)| all | bit);
     let buttons = b.buttons.iter().fold(buttons, |all, &(vk, bit)| {
-        if keys
-            .iter()
-            .any(|k| binding_held(vk, k))
-        {
-            all | bit
-        } else {
-            all
-        }
+        if held(vk) { all | bit } else { all }
     });
+    let (lt, rt) = (axis(0, KEY_LT), axis(1, KEY_RT));
+    let (down, up) = (axis(4, KEY_MOVE_DOWN), axis(5, KEY_MOVE_UP));
     let (left_trigger, right_trigger, left_y) = if driving {
-        (
-            on(KEY_LT).max(on(KEY_MOVE_DOWN)),
-            on(KEY_RT).max(on(KEY_MOVE_UP)),
-            on_key(0xA0) - on_key(0xA2),
-        )
+        (lt.max(down), rt.max(up), u8::from(fallback_held(0xA0)) as f32 - u8::from(fallback_held(0xA2)) as f32)
     } else {
-        (on(KEY_LT), on(KEY_RT), on(KEY_MOVE_UP) - on(KEY_MOVE_DOWN))
+        (lt, rt, up - down)
     };
     PadState {
         buttons,
         left_trigger,
         right_trigger,
-        left_x: on(KEY_MOVE_RIGHT) - on(KEY_MOVE_LEFT),
+        left_x: axis(3, KEY_MOVE_RIGHT) - axis(2, KEY_MOVE_LEFT),
         left_y,
-        right_x: on(KEY_LOOK_RIGHT) - on(KEY_LOOK_LEFT),
-        right_y: on(KEY_LOOK_UP) - on(KEY_LOOK_DOWN),
+        right_x: axis(7, KEY_LOOK_RIGHT) - axis(6, KEY_LOOK_LEFT),
+        right_y: axis(9, KEY_LOOK_UP) - axis(8, KEY_LOOK_DOWN),
+    }
+}
+
+fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    let driving = seat == VehicleSeat::Driver;
+    if *BINDINGS_ONLY {
+        bound_only_pad(keys, &BINDINGS, driving)
+    } else {
+        merged_pad(keys, &BINDINGS, driving)
     }
 }
 
@@ -637,6 +644,11 @@ fn stand_in_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
 static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
+// Separate direct camera motion from virtual stick motion, as in LarpCity AMD v1.3.1.
+static CAMERA_DX: AtomicI32 = AtomicI32::new(0);
+static CAMERA_DY: AtomicI32 = AtomicI32::new(0);
+const CAMERA_LIVE_US: u64 = 100_000;
+const CAMERA_BLEND_US: u64 = 1_500;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 /// The player has not let the mouse go with F6.
 static USER_WANTS: AtomicBool = AtomicBool::new(true);
@@ -794,28 +806,42 @@ pub(crate) fn wants_raw_input() -> bool {
             && !crate::settings::is_open())
 }
 
-/// The mouse's motion since the last call, for the look hook; repeated for
-/// the second camera that asks within 1.5 ms.
-pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
-    if !mouse_captured() {
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
-        return (0, 0);
-    }
+fn clear_camera_motion() {
+    let mut latch = lock(&BLEND_LATCH);
+    CAMERA_DX.store(0, Ordering::Relaxed);
+    CAMERA_DY.store(0, Ordering::Relaxed);
+    *latch = (0, 0, 0, 0);
+}
+
+fn right_stick_mouse_active() -> bool {
+    stick_mode_on() || lock(&DRAG_STICK).2
+}
+
+/// Motion since the last look call, also used by an overlapping second camera.
+pub(crate) fn take_mouse_delta_for_block(block: usize, wheel: bool) -> (i32, i32) {
     let now = now_us();
-    LAST_LOOK_PULL_US.store(now, Ordering::Relaxed);
-    // While in F5 minigame stick mode or holding virtual stick drag (Alt / Mouse4 / Mouse5),
-    // let `mouse_pad` consume raw mouse motion instead of `look_pull`.
-    if STICK_MODE.load(Ordering::Relaxed) || lock(&DRAG_STICK).2 {
+    let last = LAST_LOOK_PULL_US.swap(now, Ordering::Relaxed);
+    if !mouse_captured() || wheel || right_stick_mouse_active() {
+        clear_camera_motion();
         return (0, 0);
     }
     let mut latch = lock(&BLEND_LATCH);
     let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != 0 && last_block != 0 && block != last_block && now.saturating_sub(last_us) < 1_500 {
+    if block != 0
+        && last_block != 0
+        && block != last_block
+        && now.saturating_sub(last_us) < CAMERA_BLEND_US
+    {
         return (last_dx, last_dy);
     }
-    let dx = RAW_DX.swap(0, Ordering::AcqRel);
-    let dy = RAW_DY.swap(0, Ordering::AcqRel);
+    let dx = CAMERA_DX.swap(0, Ordering::AcqRel);
+    let dy = CAMERA_DY.swap(0, Ordering::AcqRel);
+    // Discard any motion gathered while the look camera was paused.
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= CAMERA_LIVE_US {
+        (0, 0)
+    } else {
+        (dx, dy)
+    };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -876,8 +902,14 @@ pub(crate) fn on_raw_input(lparam: isize) {
     // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
     // Clamp per-packet deltas to prevent 360-degree camera snaps after alt-tab / DPI spikes.
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX.clamp(-500, 500), Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY.clamp(-500, 500), Ordering::Relaxed);
+        let dx = mouse.lLastX.clamp(-500, 500);
+        let dy = mouse.lLastY.clamp(-500, 500);
+        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+        if mouse_captured() && !right_stick_mouse_active() {
+            CAMERA_DX.fetch_add(dx, Ordering::Relaxed);
+            CAMERA_DY.fetch_add(dy, Ordering::Relaxed);
+        }
     }
 }
 
@@ -940,8 +972,11 @@ fn apply_capture(capture: bool) {
     if CAPTURED.swap(capture, Ordering::SeqCst) == capture {
         return;
     }
+    let start = std::time::Instant::now();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
+    clear_camera_motion();
+    let cleared = start.elapsed();
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
     if capture {
         // Buttons already down (the click that took it) stay the player's own.
@@ -958,6 +993,12 @@ fn apply_capture(capture: bool) {
         );
     }
     notify_window_cursor(hwnd);
+    tracing::info!(
+        "capture change active={capture} tid={} clear_ms={:.3} total_ms={:.3}",
+        // SAFETY: no arguments or preconditions.
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+        cleared.as_secs_f64() * 1000., start.elapsed().as_secs_f64() * 1000.
+    );
 }
 
 fn focused() -> bool {
@@ -1303,10 +1344,8 @@ pub(crate) fn toggle_capture() {
 
 /// F5: toggle direct Right-Stick mouse mode for minigames (boat washing, pool, etc.).
 pub(crate) fn toggle_stick_mode() {
-    let on = !STICK_MODE.load(Ordering::Relaxed);
-    STICK_MODE.store(on, Ordering::Relaxed);
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    let on = !stick_mode_on();
+    set_stick_mode(on);
     tracing::info!(on, "mouse and keyboard: F5 minigame stick mode");
 }
 
@@ -1430,7 +1469,7 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
         MAP_MOUSE_CURSOR_ACTIVE.store(false, Ordering::Relaxed);
     }
 
-    let wheel = mousehook::is_radial_wheel_active();
+    let wheel = mousehook::refresh_radial_wheel_cache();
     {
         let mut w = lock(&WHEEL);
         if wheel {
@@ -1453,6 +1492,7 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
             *w = (0.0, 0.0, false);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
+            clear_camera_motion();
         }
     }
 
@@ -1491,30 +1531,36 @@ fn mouse_pad(seat: VehicleSeat, keys: &[KeyState]) -> PadState {
             *d = (0.0, 0.0, false);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
+            clear_camera_motion();
         }
+        drop(d);
         // --- F5 Minigame Stick Mode OR Automatic Minigame Mouse -> Right Stick Fallback ---
         // In F5 mode, `look_pull` is bypassed so moving the mouse directly drives the right stick
         // (pressure washer, pool cue, turrets, etc.). Hold Mouse4 to drive left stick instead.
         let stick_mode = STICK_MODE.load(Ordering::Relaxed);
         let last_look = LAST_LOOK_PULL_US.load(Ordering::Relaxed);
-        if !wheel && (stick_mode || now.saturating_sub(last_look) > 100_000) {
+        if !wheel {
             let (dx, dy) = (
                 RAW_DX.swap(0, Ordering::AcqRel),
                 RAW_DY.swap(0, Ordering::AcqRel),
             );
-            let mut vel = lock(&STICK_VEL);
-            let dt = ((now.saturating_sub(vel.2)) as f32 * 1e-6).clamp(0.001, 0.05);
-            let decay = (-dt * 12.0).exp();
-            let gain = 0.065 * stick_mouse_sens() * (mouse_sensitivity() / DEFAULT_MOUSE_SENS).clamp(0.4, 2.5);
-            let sy = if mouse_invert_y() { 1.0 } else { -1.0 };
-            vel.0 = (vel.0 * decay + dx as f32 * gain).clamp(-1.0, 1.0);
-            vel.1 = (vel.1 * decay + dy as f32 * gain * sy).clamp(-1.0, 1.0);
-            vel.2 = now;
-            if vel.0.abs() > 0.015 {
-                pad.right_x = vel.0;
-            }
-            if vel.1.abs() > 0.015 {
-                pad.right_y = vel.1;
+            if stick_mode || last_look == 0 || now.saturating_sub(last_look) >= CAMERA_LIVE_US {
+                let mut vel = lock(&STICK_VEL);
+                let dt = ((now.saturating_sub(vel.2)) as f32 * 1e-6).clamp(0.001, 0.05);
+                let decay = (-dt * 12.0).exp();
+                let gain = 0.065
+                    * stick_mouse_sens()
+                    * (mouse_sensitivity() / DEFAULT_MOUSE_SENS).clamp(0.4, 2.5);
+                let sy = if mouse_invert_y() { 1.0 } else { -1.0 };
+                vel.0 = (vel.0 * decay + dx as f32 * gain).clamp(-1.0, 1.0);
+                vel.1 = (vel.1 * decay + dy as f32 * gain * sy).clamp(-1.0, 1.0);
+                vel.2 = now;
+                if vel.0.abs() > 0.015 {
+                    pad.right_x = vel.0;
+                }
+                if vel.1.abs() > 0.015 {
+                    pad.right_y = vel.1;
+                }
             }
         }
     }
@@ -1607,6 +1653,41 @@ mod tests {
         // A letter outside the places goes by what the layout prints; Shift either side.
         assert!(binding_held(b'M', &key(0x27, b'M')));
         assert!(binding_held(0x10, &key(0x2A, 0xA0)));
+    }
+
+    fn scanned(scan_code: u32, virtual_key: u8) -> KeyState {
+        KeyState { scan_code, virtual_key, ..Default::default() }
+    }
+
+    #[test]
+    fn merged_bindings_replace_axes_and_suppress_other_fallbacks() {
+        let b = parse("RT = Mouse1, X\nMoveUp = E").unwrap();
+        let x = [scanned(0x2D, b'X')];
+        let e = [scanned(0x12, b'E')];
+        let w = [scanned(0x11, b'W')];
+        let c = [scanned(0x2E, b'C')];
+
+        let shot = merged_pad(&x, &b, false);
+        assert_eq!((shot.buttons, shot.right_trigger), (0, 1.0));
+        let walk = merged_pad(&e, &b, false);
+        assert_eq!((walk.buttons, walk.left_y, walk.right_trigger), (0, 1.0, 0.0));
+        assert_eq!(merged_pad(&w, &b, false).left_y, 0.0);
+        assert_eq!(merged_pad(&c, &b, false).right_trigger, 0.0);
+        let drive = merged_pad(&e, &b, true);
+        assert_eq!((drive.left_y, drive.right_trigger), (0.0, 1.0));
+    }
+
+    #[test]
+    fn mouse_only_axes_keep_keyboard_fallbacks_and_driving_pitch() {
+        let b = parse("LT = Mouse2\nRT = Mouse1\nLS = Shift").unwrap();
+        let camera_up = [scanned(0x17, b'I')];
+        let aim = [scanned(0x2C, b'Z')];
+        let shoot = [scanned(0x2E, b'C')];
+        let pitch_up = [scanned(0x2A, 0xA0)];
+        assert_eq!(merged_pad(&camera_up, &b, false).right_y, 1.0);
+        assert_eq!(merged_pad(&aim, &b, false).left_trigger, 1.0);
+        assert_eq!(merged_pad(&shoot, &b, false).right_trigger, 1.0);
+        assert_eq!(merged_pad(&pitch_up, &b, true).left_y, 1.0);
     }
 
     #[test]
