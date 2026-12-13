@@ -1,3 +1,11 @@
+# Unreleased
+
+## Texture allocation and frame diagnostics
+
+- Skip a redundant scan of undersized free blocks when a fragmented D3D12 texture heap cannot fit a request. Ported from [LarpCity 8a462bc6](https://github.com/larpcity/larp/commit/8a462bc6e74d262a7507c2ed361604462b11fde7).
+- For a peak presenter wait, look for `worker preceding_signal` in the frame log. Match its frame and context to `wait peak`. The entry identifies the producer, worker, event handle, inner wait duration and largest wall-time phase since that worker's previous observed signal. An `unscoped` interval falls outside measured phases. Intervals can overlap. Signal matches are best-effort and a missing sample is possible.
+- Validation covered eight frame-wait tests and a CPU-only D3D12MA virtual block benchmark. After freeing alternate 4 KiB blocks in a full 32 MiB heap, 2,000 failed 8 KiB requests took 21.460 ms before and 0.029 ms after the fix (median of five runs). Freeing the intervening block allowed the next request to succeed in both builds. In-game FPS and frame-time effects remain unmeasured.
+
 # ZwynLarp-AMD v4.6.5
 
 ## Graphics and compatibility

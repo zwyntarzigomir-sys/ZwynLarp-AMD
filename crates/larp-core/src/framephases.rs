@@ -130,6 +130,18 @@ impl Snapshot {
         self.0.iter().sum::<u64>() as f64 / 1_000_000.
     }
 
+    /// Largest exclusive wall-time phase, including gaps outside scopes.
+    pub fn dominant(self, elapsed_ms: f64) -> (&'static str, f64) {
+        let mut best = ("unscoped", (elapsed_ms - self.measured_ms()).max(0.));
+        for (name, ns) in NAMES.into_iter().zip(self.0) {
+            let ms = ns as f64 / 1_000_000.;
+            if ms > best.1 {
+                best = (name, ms);
+            }
+        }
+        best
+    }
+
     pub fn milliseconds(self) -> Times {
         Times(self.0, 1_000_000.)
     }

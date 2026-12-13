@@ -115,9 +115,31 @@ pub fn observing_worker() -> bool {
     WORKER_UNTIL.get().is_some_and(|at| at.elapsed() <= MAX_GAP)
 }
 
-fn record_worker(tid: u32) {
+#[derive(Clone, Copy)]
+struct WorkerInterval {
+    ms: f64,
+    dominant: (&'static str, f64),
+}
+
+// Separate from the coarser CPU sampling cadence. Only observed signals
+// advance this clock. Never wait for the reader or reuse another edge.
+thread_local! {
+    static LAST_EDGE: Cell<Option<(Instant, Snapshot)>> = const { Cell::new(None) };
+}
+static EDGE: Mutex<Option<(u64, WorkerInterval)>> = Mutex::new(None);
+
+fn record_worker(tid: u32, tagged: u64) {
     let at = Instant::now();
     WORKER_UNTIL.set(Some(at));
+    let phases = snapshot();
+    if let Some((previous, counters)) = LAST_EDGE.replace(Some((at, phases)))
+        && at.duration_since(previous) <= MAX_GAP
+        && let Some(delta) = phases.since(counters)
+        && let Ok(mut edge) = EDGE.try_lock()
+    {
+        let ms = at.duration_since(previous).as_secs_f64() * 1000.;
+        *edge = Some((tagged, WorkerInterval { ms, dominant: delta.dominant(ms) }));
+    }
     let mut last = WORKER_STAMP.take();
     // CPU counters have limited resolution. Sample at most every 25 ms
     // per worker and keep signal counts separately from sampled spans.
@@ -126,7 +148,7 @@ fn record_worker(tid: u32) {
         let now = Stamp {
             at,
             cpu: PresentCpu::read(),
-            phases: snapshot(),
+            phases,
         };
         span = last.and_then(|s| Span::between(s, now, Inner::default()));
         last = Some(now);
@@ -234,6 +256,7 @@ struct Stamp {
 
 #[derive(Default, Clone, Copy)]
 struct Inner {
+    worker: Option<WorkerInterval>,
     handle: usize,
     ms: f64,
     source: usize,
@@ -381,7 +404,7 @@ pub(super) fn inner_signal(handle: usize, source: SignalSource) {
         .compare_exchange(token, tagged, Relaxed, Relaxed)
         .is_ok()
     {
-        record_worker(tid);
+        record_worker(tid, tagged);
     }
 }
 
@@ -404,7 +427,15 @@ impl InnerWatch {
             0
         };
         let (source, tid) = decode(self.token, tagged, result);
+        let worker = if tid != 0 {
+            EDGE.try_lock().ok().and_then(|mut edge| {
+                edge.take_if(|(id, _)| *id == tagged).map(|(_, sample)| sample)
+            })
+        } else {
+            None
+        };
         let inner = Inner {
+            worker,
             ms,
             source,
             tid,
@@ -712,6 +743,13 @@ fn describe_peak(key: &str, p: Peak) {
             s.phases.milliseconds()
         );
         describe_inner(p.tid, s.inner);
+        if let Some(worker) = s.inner.worker {
+            tracing::info!(
+                "worker preceding_signal context={key} frame={} producer_tid={} worker_tid={} handle={:#x} inner_wait_ms={:.3} since_observed_signal_ms={:.3} dominant={} dominant_ms={:.3}",
+                p.frame, p.tid, s.inner.tid, s.inner.handle, s.inner.ms,
+                worker.ms, worker.dominant.0, worker.dominant.1
+            );
+        }
     }
 }
 
@@ -793,6 +831,23 @@ mod tests {
         assert_eq!(decode(token, tag, 258), (0, 0));
         assert_eq!(decode(token + (1 << 35), tag, 0), (0, 0));
         assert_eq!(decode(token, token, 0), (0, 0));
+    }
+
+    #[test]
+    fn worker_signal_carries_only_matching_interval() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        LAST_EDGE.set(Some((Instant::now() - Duration::from_millis(10), snapshot())));
+        LONGEST.set(Inner::default());
+        let watch = inner_begin(123);
+        inner_signal(123, SignalSource::Event);
+        watch.finish(0);
+        let sample = LONGEST.take().worker.unwrap();
+        assert!(sample.ms >= 10.);
+        assert_eq!(sample.dominant.0, "unscoped");
+        let watch = inner_begin(123);
+        inner_signal(123, SignalSource::Event);
+        watch.finish(258);
+        assert!(LONGEST.take().worker.is_none());
     }
 
     #[test]
