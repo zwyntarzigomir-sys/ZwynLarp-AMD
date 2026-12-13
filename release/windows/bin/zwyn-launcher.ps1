@@ -156,6 +156,7 @@ if (Test-Path -LiteralPath $cover) {
 $icon = Join-Path $assets 'icon.ico'
 if (Test-Path -LiteralPath $icon) { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([Uri]$icon) }
 
+. (Join-Path $PSScriptRoot 'read-options.ps1')
 $optsPath = Join-Path $Root 'options.ini'
 $picturePath = Join-Path $Root 'data\7952987A\settings.ini'
 $consolePath = Join-Path $Root 'launcher.ini'
@@ -177,7 +178,16 @@ function Write-Text($path, $text) {
     $stage = Join-Path $parent ('.zwyn-' + [guid]::NewGuid().ToString('N'))
     [IO.File]::WriteAllText($stage, $text, $utf8)
     try {
-        if ([IO.File]::Exists($path)) { [IO.File]::Replace($stage, $path, [NullString]::Value) }
+        if ([IO.File]::Exists($path)) {
+            $backup = [NullString]::Value
+            if ($path -eq $optsPath) {
+                $backup = "$path.bak"
+                if ([IO.File]::ReadAllText($path) -notmatch '(?m)^[ \t]*[a-z_][a-z0-9_]*[ \t]*=') {
+                    $backup = "$path.damaged-" + [guid]::NewGuid().ToString('N')
+                }
+            }
+            [IO.File]::Replace($stage, $path, $backup)
+        }
         else { [IO.File]::Move($stage, $path) }
     } finally {
         if ([IO.File]::Exists($stage)) { [IO.File]::Delete($stage) }
@@ -296,7 +306,7 @@ function Get-Fg($opts, $picture) {
     return ('{0}:{1}' -f (Get-Value $picture 'frame_generator'), $factor)
 }
 function Load-Settings {
-    $opts = Read-Text $optsPath
+    $opts = Read-LauncherOptions $optsPath
     $picture = Read-Text $picturePath
     $console = (Read-Text $consolePath).Trim()
     $script:loading = $true
@@ -347,7 +357,7 @@ function Update-Fg($opts, $picture, $choice) {
 }
 function Save-Settings {
     if (!(Get-Process -Name larp -ErrorAction SilentlyContinue)) {
-        $opts = Read-Text $optsPath
+        $opts = Read-LauncherOptions $optsPath
         $picture = Read-Text $picturePath
         $oldOpts = $opts
         $oldPicture = $picture
@@ -364,7 +374,7 @@ function Save-Settings {
             $opts, $picture = Update-Fg $opts $picture (Get-Choice 'fg')
         }
         if ($picture -cne $oldPicture) { Write-Text $picturePath $picture }
-        if ($opts -cne $oldOpts) { Write-Text $optsPath $opts }
+        if ($opts -cne $oldOpts -or $oldOpts -cne (Read-Text $optsPath)) { Write-Text $optsPath $opts }
         if ($original['console'] -ne (Get-Choice 'console')) {
             Write-Text $consolePath ((Get-Choice 'console') + $nl)
         }

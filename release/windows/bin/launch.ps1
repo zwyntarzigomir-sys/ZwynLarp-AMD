@@ -23,14 +23,15 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
 $opt = @{ old_gpu = 'off'; rt_mode = 'auto'; frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'on'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; bindings_only = 'off' }
-if (Test-Path $ini) {
-    foreach ($line in Get-Content $ini) {
-        $t = ($line -replace '[;#].*$', '').Trim()
-        if (-not $t) { continue }
-        $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
-        if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
-        $opt[$k] = $v
-    }
+. (Join-Path $bin 'read-options.ps1')
+$lineNumber = 0
+foreach ($line in ((Read-LauncherOptions $ini) -split '\r\n|\n|\r')) {
+    $lineNumber++
+    $t = ($line -replace '[;#].*$', '').Trim()
+    if (-not $t) { continue }
+    $k, $v = $t -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
+    if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini} line ${lineNumber}: not an option: $line" }
+    $opt[$k] = $v
 }
 if ($opt['old_gpu'] -notin 'on','off') { throw 'old_gpu must be on or off' }
 if ($opt['rt_mode'] -notin 'auto','on','off') { throw 'rt_mode must be auto, on or off' }
