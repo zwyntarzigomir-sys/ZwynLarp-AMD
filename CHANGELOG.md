@@ -1,3 +1,13 @@
+# ZwynLarp-AMD v4.6.6.1
+
+## Launcher settings recovery
+
+This full Windows package includes the v4.6.6 INI hotfix. Extract it into a new folder and open launcher.cmd. Keep your previous folder for rollback. To retain custom options, copy your previous options.ini and options.ini.bak if available before opening the launcher.
+
+- The Windows launcher and startup script ignore invisible padding that could trigger a blank "not an option" error.
+- Saving changed options keeps the previous configuration in options.ini.bak. An empty file falls back to the backup, then to bundled defaults. Review the settings and save to write the recovered configuration.
+- Previously lost custom values require a surviving copy. Invalid option names still produce a line-numbered error.
+
 # ZwynLarp-AMD v4.6.6
 
 ## Texture allocation and frame diagnostics
