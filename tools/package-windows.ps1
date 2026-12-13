@@ -5,7 +5,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $root 'VERSION') -Raw).Trim()
-if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw "Invalid release version $version" }
+if ($version -notmatch '^v\d+\.\d+\.\d+(\.\d+)?$') { throw "Invalid release version $version" }
 $name = "ZwynLarp-AMD-$version"
 $stage = Join-Path $OutputDir $name
 $zip = "$stage.zip"

@@ -195,12 +195,25 @@ $env:LARP_OPT_COPY_BATCH = '1'
 $env:LARP_OPT_LIST_REUSE = '1'
 $env:LARP_OPT_RELEASE_HELD = '1'
 $env:LARP_OPT_VIEW_MIRROR = '1'
-# Leave CPU time for Windows, audio, and input during gameplay.
-$env:LARP_SUBRENDER_WORKERS = '6'
-$env:LARP_PIPELINE_BACKGROUND_THREADS = '1'
-$env:LARP_DSTORAGE_WORKERS = '2'
-$env:LARP_DSTORAGE_STAGING_MB = '256'
-$env:LARP_FRAME_SPIN_US = '250'
+# Scale worker counts to CPU threads so world/texture streaming does not starve,
+# while still leaving headroom for Windows, audio, and input during gameplay.
+$cpuThreads = [Math]::Max(4, [Environment]::ProcessorCount)
+$halfThreads = [int][Math]::Floor($cpuThreads / 2)
+if (-not $env:LARP_SUBRENDER_WORKERS) {
+    $env:LARP_SUBRENDER_WORKERS = [string]([Math]::Max(4, [Math]::Min(6, $halfThreads)))
+}
+if (-not $env:LARP_PIPELINE_BACKGROUND_THREADS) {
+    $env:LARP_PIPELINE_BACKGROUND_THREADS = '1'
+}
+if (-not $env:LARP_DSTORAGE_WORKERS) {
+    $env:LARP_DSTORAGE_WORKERS = [string]([Math]::Max(4, [Math]::Min(8, $halfThreads)))
+}
+if (-not $env:LARP_DSTORAGE_STAGING_MB) {
+    $env:LARP_DSTORAGE_STAGING_MB = '256'
+}
+if (-not $env:LARP_FRAME_SPIN_US) {
+    $env:LARP_FRAME_SPIN_US = '250'
+}
 # Lower CPU overhead (keep DSP convolution ON so phone calls / TVs / world speakers have audio)
 $env:LARP_NO_ADVISOR = '1'
 

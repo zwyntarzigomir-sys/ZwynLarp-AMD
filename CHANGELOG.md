@@ -1,3 +1,13 @@
+# ZwynLarp-AMD v4.6.6.2
+
+## Streaming, launcher and packaging fixes
+
+- **Faster world & texture streaming (blurry LOD / slow map loading fix):** `launch.ps1` previously hardcoded `LARP_DSTORAGE_WORKERS=2`, throttling CPU BCPack/zlib texture and map chunk decompression. It now scales `LARP_DSTORAGE_WORKERS` dynamically to CPU thread count (`4`–`8`, e.g. `6` on 12-thread CPUs and `8` on 16-thread CPUs) and respects existing environment overrides (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_SUBRENDER_WORKERS`, `LARP_FRAME_SPIN_US`).
+- **Adrenalin profile backup cleanup:** `radeon-profile.ps1` now normalizes executable paths when checking for an existing entry, skips writing a backup when the database is busy, and keeps `gmdb-original.blb` + `gmdb-last-before.blb` instead of creating unbounded per-launch backup files.
+- **Release packaging script:** `tools/package-windows.ps1` now accepts 4-part hotfix version tags (`vX.Y.Z.W`).
+
+---
+
 # ZwynLarp-AMD v4.6.6.1
 
 ## Launcher settings recovery

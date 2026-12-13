@@ -12,8 +12,13 @@ function Register-RadeonGame([string]$Root, [string]$DatabasePath) {
         return 'Unsupported'
     }
     $games = @($db['games'])
+    $exeNorm = [IO.Path]::GetFullPath($exe)
     foreach ($game in $games) {
-        if ($game -is [System.Collections.IDictionary] -and $game['exe_path'] -ieq $exe) { return 'Already registered' }
+        if ($game -is [System.Collections.IDictionary] -and $game['exe_path']) {
+            $gPath = [string]$game['exe_path']
+            try { $gPath = [IO.Path]::GetFullPath($gPath) } catch { }
+            if ($gPath -ieq $exeNorm) { return 'Already registered' }
+        }
     }
 
     $entry = @{
@@ -52,13 +57,17 @@ function Register-RadeonGame([string]$Root, [string]$DatabasePath) {
     $backupDir = Join-Path $Root 'backup-adrenalin'
     [IO.Directory]::CreateDirectory($backupDir) | Out-Null
     $stamp = [guid]::NewGuid().ToString('N')
-    $backup = Join-Path $backupDir "gmdb-before-$stamp.blb"
+    $origBackup = Join-Path $backupDir 'gmdb-original.blb'
+    $lastBackup = Join-Path $backupDir 'gmdb-last-before.blb'
     $temp = Join-Path (Split-Path -Parent $DatabasePath) ".zwyn-gmdb-$stamp.tmp"
     $encoding = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($backup, $before, $encoding)
     try {
         [IO.File]::WriteAllText($temp, $after, $encoding)
         if ([IO.File]::ReadAllText($DatabasePath) -cne $before) { return 'Busy' }
+        if (![IO.File]::Exists($origBackup)) {
+            [IO.File]::WriteAllText($origBackup, $before, $encoding)
+        }
+        [IO.File]::WriteAllText($lastBackup, $before, $encoding)
         [IO.File]::Replace($temp, $DatabasePath, [NullString]::Value)
         return 'Registered'
     } finally {
