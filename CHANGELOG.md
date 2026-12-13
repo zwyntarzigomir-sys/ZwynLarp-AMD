@@ -1,4 +1,4 @@
-# Unreleased
+# ZwynLarp-AMD v4.6.6
 
 ## Texture allocation and frame diagnostics
 
